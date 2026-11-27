@@ -3,6 +3,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 const catalogView = () => import('./views/Catalog.vue')
 const catalogTitles: Record<string, string> = {
   knowledge: '知识库',
+  'test-case-modules': '测试用例',
   'ui-testing': 'UI 自动化',
   templates: '模板与策略',
   'skill-library': 'Skills 技能库',
@@ -26,7 +27,7 @@ export default createRouter({
     ...Object.entries(catalogTitles).map(([catalog, title]) => ({
       path: `/${catalog}`,
       component: catalogView,
-      meta: { catalog, title, section: '智能测试' },
+      meta: { catalog, title, section: catalog === 'test-case-modules' ? '测试管理' : '智能测试' },
     })),
     { path: '/ai', component: () => import('./views/AIStudio.vue'), meta: { title: 'AI 智能工作室', section: '智能中心' } },
     { path: '/chat', component: () => import('./views/AIStudio.vue'), meta: { title: 'Agent 对话', section: '智能中心' } },

@@ -6,7 +6,7 @@ from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 from rest_framework.test import APIClient
-from .models import Project, Membership, Asset, Run, Resource, Attachment, Entity
+from .models import Project, Membership, Asset, Run, Job, Resource, Attachment, Entity, AppRecording, AppVideoCapture
 from .worker import claim, execute, recover_stale
 
 class APITests(TestCase):
@@ -43,6 +43,21 @@ class APITests(TestCase):
         self.assertEqual(data['count'],1)
         self.assertEqual(data['results'][0]['case_count'],1)
         self.assertEqual(self.client.get(f'/api/projects/{self.other.pk}/').status_code,404)
+    def test_project_delete_cleans_nested_entities_and_mobile_recordings(self):
+        parent=Entity.objects.create(project=self.project,kind='module',name='登录',created_by=self.owner)
+        Entity.objects.create(project=self.project,kind='ui_case',name='登录流程',parent=parent,created_by=self.owner)
+        resource=Resource.objects.create(project=self.project,kind='mcp',name='Mobile MCP')
+        recording=AppRecording.objects.create(project=self.project,resource=resource,created_by=self.owner,device_id='device-1',package_name='com.example.app')
+        capture=AppVideoCapture.objects.create(project=self.project,resource=resource,created_by=self.owner,device_id='device-1',package_name='com.example.app',recording_key='recording-key-1',recording=recording)
+
+        response=self.client.delete(f'/api/projects/{self.project.pk}/')
+
+        self.assertEqual(response.status_code,204)
+        self.assertFalse(Project.objects.filter(pk=self.project.pk).exists())
+        self.assertFalse(Entity.objects.filter(pk__in=[parent.pk]).exists())
+        self.assertFalse(Resource.objects.filter(pk=resource.pk).exists())
+        self.assertFalse(AppRecording.objects.filter(pk=recording.pk).exists())
+        self.assertFalse(AppVideoCapture.objects.filter(pk=capture.pk).exists())
     def test_viewer_read_only(self):
         self.client.force_authenticate(self.viewer)
         self.assertEqual(self.client.get('/api/assets/').data['count'],1)
@@ -62,6 +77,112 @@ class APITests(TestCase):
         self.assertEqual(self.client.post('/api/assets/',self.payload(data={'steps':[{'action':'missing expected'}]}),format='json').status_code,400)
         foreign=Asset.objects.create(project=self.other,kind='case',name='foreign',created_by=self.outsider)
         self.assertEqual(self.client.post('/api/assets/',self.payload(kind='plan',data={'case_ids':[foreign.pk]}),format='json').status_code,400)
+    def test_plan_composes_ready_flows_in_order_and_validates_environment(self):
+        extra=Asset.objects.create(project=self.project,kind='case',name='补充用例',status='ready',created_by=self.owner,data={'steps':[{'action':'点击','expected':'打开'}]})
+        flow=Asset.objects.create(project=self.project,kind='flow',name='登录流程',status='ready',created_by=self.owner,data={'case_ids':[self.case.pk],'tags':['冒烟']})
+        environment=Entity.objects.create(project=self.project,kind='environment',name='测试环境',config={},created_by=self.owner)
+        response=self.client.post('/api/assets/',{
+            'project':self.project.pk,'kind':'plan','name':'登录计划','status':'ready',
+            'data':{'flow_ids':[flow.pk],'direct_case_ids':[extra.pk],'case_ids':[],'environment_id':environment.pk},
+        },format='json')
+        self.assertEqual(response.status_code,201,response.data)
+        plan=Asset.objects.get(pk=response.data['id'])
+        self.assertEqual(plan.data['case_ids'],[self.case.pk,extra.pk])
+        self.assertEqual(plan.data['flow_snapshots'][0]['name'],'登录流程')
+        self.assertEqual(plan.data['environment_key'],'测试环境')
+        run_response=self.client.post('/api/runs/',{'source':plan.pk},format='json')
+        self.assertEqual(run_response.status_code,202,run_response.data)
+        run=Run.objects.get(pk=run_response.data['id'])
+        self.assertEqual([case['id'] for case in run.snapshot],[self.case.pk,extra.pk])
+        self.assertEqual(self.client.delete(f'/api/assets/{flow.pk}/').status_code,400)
+
+    def test_plan_rejects_foreign_flow_and_missing_environment_when_ready(self):
+        foreign_flow=Asset.objects.create(project=self.other,kind='flow',name='外部流程',created_by=self.outsider,data={'case_ids':[]})
+        response=self.client.post('/api/assets/',{
+            'project':self.project.pk,'kind':'plan','name':'非法计划','status':'ready',
+            'data':{'flow_ids':[foreign_flow.pk],'direct_case_ids':[],'case_ids':[]},
+        },format='json')
+        self.assertEqual(response.status_code,400)
+        local_flow=Asset.objects.create(project=self.project,kind='flow',name='本地流程',status='ready',created_by=self.owner,data={'case_ids':[self.case.pk]})
+        response=self.client.post('/api/assets/',{
+            'project':self.project.pk,'kind':'plan','name':'缺少环境','status':'ready',
+            'data':{'flow_ids':[local_flow.pk],'direct_case_ids':[],'case_ids':[]},
+        },format='json')
+        self.assertEqual(response.status_code,400)
+
+    def test_ui_plan_submits_live_job_with_selected_runtime_environment(self):
+        environment_response=self.client.post('/api/entities/',{
+            'project':self.project.pk,'kind':'ui_environment','name':'真实 Web 环境',
+            'config':{'base_url':'https://example.test','variables':{
+                'username':'test-user','password':'{{secret:LOGIN_PASSWORD}}'}},
+        },format='json')
+        self.assertEqual(environment_response.status_code,201,environment_response.data)
+        environment=Entity.objects.get(pk=environment_response.data['id'])
+        case=Entity.objects.create(
+            project=self.project,kind='ui_case',name='账号登录',created_by=self.owner,
+            config={'platform':'web','base_url':'https://example.test','steps':[
+                {'action':'fill','selector':'#username','value':'{{username}}'},
+                {'action':'fill','selector':'#password','value':'{{password}}'},
+            ]})
+        flow=Entity.objects.create(
+            project=self.project,kind='ui_flow',name='Web 登录流程',created_by=self.owner,
+            config={'platform':'web','status':'ready','case_ids':[case.pk]})
+
+        response=self.client.post('/api/assets/',{
+            'project':self.project.pk,'kind':'plan','name':'真实登录计划','status':'ready',
+            'data':{'ui_flow_ids':[flow.pk],'flow_ids':[],'direct_case_ids':[],'case_ids':[],
+                    'environment_id':environment.pk},
+        },format='json')
+
+        self.assertEqual(response.status_code,201,response.data)
+        plan=Asset.objects.get(pk=response.data['id'])
+        self.assertEqual(plan.data['ui_case_ids'],[case.pk])
+        self.assertEqual(plan.data['environment_key'],environment.name)
+        submitted=self.client.post(f'/api/assets/{plan.pk}/execute_ui_plan/',{},format='json')
+        self.assertEqual(submitted.status_code,202,submitted.data)
+        job=Job.objects.get(pk=submitted.data['id'])
+        self.assertEqual(job.kind,'ui')
+        self.assertEqual(job.mode,'live')
+        self.assertEqual(job.payload['environment_id'],environment.pk)
+        self.assertEqual(job.payload['snapshots'][0]['config']['steps'][0]['value'],'{{username}}')
+        from .executors import interpolate
+        with patch.dict(os.environ,{'TESTPILOT_SECRET_LOGIN_PASSWORD':'runtime-password'}):
+            config=interpolate(job.payload['snapshots'][0]['config'],environment.config['variables'])
+        self.assertEqual(config['steps'][0]['value'],'test-user')
+        self.assertEqual(config['steps'][1]['value'],'runtime-password')
+        self.assertEqual(self.client.delete(f'/api/entities/{flow.pk}/').status_code,400)
+        self.assertEqual(self.client.delete(f'/api/entities/{environment.pk}/').status_code,400)
+
+    def test_ui_plan_can_directly_select_ui_cases_without_a_flow(self):
+        environment_response=self.client.post('/api/entities/',{
+            'project':self.project.pk,'kind':'ui_environment','name':'Web 运行环境',
+            'config':{'base_url':'https://example.test','variables':{}},
+        },format='json')
+        self.assertEqual(environment_response.status_code,201,environment_response.data)
+        environment=Entity.objects.get(pk=environment_response.data['id'])
+        case=Entity.objects.create(
+            project=self.project,kind='ui_case',name='Web 首页检查',created_by=self.owner,
+            config={'platform':'web','base_url':'https://example.test','steps':[
+                {'action':'assert_text','value':'Welcome'}]},
+        )
+
+        response=self.client.post('/api/assets/',{
+            'project':self.project.pk,'kind':'plan','name':'Web 首页计划','status':'ready',
+            'data':{'flow_ids':[],'direct_case_ids':[],'case_ids':[],
+                    'ui_flow_ids':[],'direct_ui_case_ids':[case.pk],
+                    'environment_id':environment.pk},
+        },format='json')
+
+        self.assertEqual(response.status_code,201,response.data)
+        plan=Asset.objects.get(pk=response.data['id'])
+        self.assertEqual(plan.data['ui_case_ids'],[case.pk])
+        self.assertEqual(plan.data['ui_case_snapshots'][0]['name'],case.name)
+        submitted=self.client.post(f'/api/assets/{plan.pk}/execute_ui_plan/',{},format='json')
+        self.assertEqual(submitted.status_code,202,submitted.data)
+        job=Job.objects.get(pk=submitted.data['id'])
+        self.assertEqual(job.payload['ui_case_ids'],[case.pk])
+        self.assertEqual(job.payload['snapshots'][0]['id'],case.pk)
+
     def test_crud_filter_pagination_and_export(self):
         for i in range(12): self.client.post('/api/assets/',self.payload(name=f'批次-{i}'),format='json')
         res=self.client.get('/api/assets/',{'project':self.project.pk,'kind':'case','search':'批次'})

@@ -12,6 +12,8 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument('directory')
         parser.add_argument('--project-key', required=True)
+        parser.add_argument('--name', action='append', default=[],
+                            help='Import only the named Skill directory; may be repeated.')
 
     def handle(self, *args, **options):
         root = Path(options['directory']).expanduser().resolve()
@@ -22,8 +24,11 @@ class Command(BaseCommand):
         except Project.DoesNotExist as exc:
             raise CommandError('项目不存在') from exc
         files = sorted(root.glob('*/SKILL.md'))
+        requested_names = set(options['name'])
+        if requested_names:
+            files = [path for path in files if path.parent.name in requested_names]
         if not files:
-            raise CommandError('未找到 */SKILL.md')
+            raise CommandError('未找到匹配的 */SKILL.md；请确认目录和 --name')
         created = updated = 0
         for path in files:
             text = path.read_text(encoding='utf-8')

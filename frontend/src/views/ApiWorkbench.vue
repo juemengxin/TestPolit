@@ -206,7 +206,7 @@ onBeforeUnmount(()=>{generation++;clearTimers();window.removeEventListener('befo
   <div class="api-workbench">
     <div class="page-heading">
       <div><div class="heading-eyebrow">API WORKSPACE</div><h1>接口自动化 <span class="heading-tag">{{items.length}}</span></h1><p>组织接口、构建请求，在同一工作台完成调试与验证。</p></div>
-      <div class="inline-actions"><el-button @click="router.push('/api-testing/manage')"><Icon name="Setting"/>用例与配置</el-button><el-button v-if="store.canEdit" type="primary" @click="open()"><Icon name="Plus"/>新建接口</el-button></div>
+      <div class="inline-actions"><el-button v-if="store.canEdit" @click="router.push('/ui-testing/record?platform=api')"><Icon name="VideoPlay"/>网络录制</el-button><el-button @click="router.push('/api-testing/manage')"><Icon name="Setting"/>用例与配置</el-button><el-button v-if="store.canEdit" type="primary" @click="open()"><Icon name="Plus"/>新建接口</el-button></div>
     </div>
     <div class="workspace-nav panel"><strong>接口工作台</strong><el-button text @click="router.push('/api-testing/manage')">批量执行 / 环境 / 公共函数</el-button><span class="nav-spacer"/><el-button v-if="store.canEdit" text :disabled="drafts.some(draft=>draft.busy||draft.saving)" @click="importOpen=true">同步 OpenAPI</el-button><a :href="`/api/entities/export/?project=${store.projectId}&kind=api`">导出接口</a></div>
     <div class="workspace-grid">

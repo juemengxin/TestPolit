@@ -9,8 +9,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app/backend
 ARG PIP_INDEX_URL=https://pypi.org/simple
 COPY backend/requirements-lock.txt ./requirements-lock.txt
+COPY backend/recording-proxy-requirements.txt ./recording-proxy-requirements.txt
 # Reuse the official image's Python environment and installed Chrome.
 RUN python -m pip install --disable-pip-version-check -r requirements-lock.txt gunicorn==23.0.0 \
+    && python -m pip install --disable-pip-version-check --target=/opt/testpilot-mitmproxy -r recording-proxy-requirements.txt \
     && python -m playwright install ffmpeg \
     && apt-get update \
     && apt-get install -y --no-install-recommends antiword \

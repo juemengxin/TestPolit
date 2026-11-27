@@ -2,7 +2,7 @@ import os
 from cryptography.fernet import Fernet
 from django.db.models import Count
 from rest_framework import serializers
-from .models import Project, Resource, Asset, Run, Attachment, Membership
+from .models import Project, Resource, Asset, Run, Attachment, Membership, Entity
 from .access import projects_for, role_for, require_write
 
 class ProjectSerializer(serializers.ModelSerializer):
@@ -80,9 +80,11 @@ class AssetSerializer(ScopedSerializer):
         kind = attrs.get('kind', getattr(self.instance, 'kind', None))
         project = attrs.get('project', getattr(self.instance, 'project', None))
         if not isinstance(data, dict): raise serializers.ValidationError({'data':'必须为 JSON 对象'})
+        data = dict(data)
+        attrs['data'] = data
         if data.get('module_id'):
-            from .models import Entity
-            if type(data['module_id']) is not int or not Entity.objects.filter(pk=data['module_id'],project=project,kind='module').exists():
+            if (type(data['module_id']) is not int or not Entity.objects.filter(
+                    pk=data['module_id'], project=project, kind__in=['module', 'test_case_module']).exists()):
                 raise serializers.ValidationError({'data':'模块不存在或不属于当前项目'})
         agent_id = data.get('agent_id')
         if agent_id is not None:
@@ -104,6 +106,158 @@ class AssetSerializer(ScopedSerializer):
                 raise serializers.ValidationError({'data':'case_ids 必须为整数数组，最多 1000 条'})
             if Asset.objects.filter(project=project, kind='case', pk__in=ids).count() != len(set(ids)):
                 raise serializers.ValidationError({'data':'关联用例不存在或不属于当前项目'})
+        if kind == 'plan':
+            flow_ids = data.get('flow_ids', [])
+            if not isinstance(flow_ids, list) or any(type(i) is not int for i in flow_ids) or len(flow_ids) > 1000:
+                raise serializers.ValidationError({'data':'flow_ids 必须为整数数组，最多 1000 条'})
+            if len(flow_ids) != len(set(flow_ids)):
+                raise serializers.ValidationError({'data':'同一测试流程不能重复添加'})
+            ui_flow_ids = data.get('ui_flow_ids', [])
+            if not isinstance(ui_flow_ids, list) or any(type(i) is not int for i in ui_flow_ids) or len(ui_flow_ids) > 1000:
+                raise serializers.ValidationError({'data':'ui_flow_ids 必须为整数数组，最多 1000 条'})
+            if len(ui_flow_ids) != len(set(ui_flow_ids)):
+                raise serializers.ValidationError({'data':'同一 UI 测试流程不能重复添加'})
+            direct_ui_case_ids = data.get('direct_ui_case_ids', data.get('ui_case_ids', []) if not ui_flow_ids else [])
+            if not isinstance(direct_ui_case_ids, list) or any(type(i) is not int for i in direct_ui_case_ids) or len(direct_ui_case_ids) > 1000:
+                raise serializers.ValidationError({'data':'direct_ui_case_ids 必须为整数数组，最多 1000 条'})
+            if len(direct_ui_case_ids) != len(set(direct_ui_case_ids)):
+                raise serializers.ValidationError({'data':'同一 UI 用例不能重复添加'})
+            flows = list(Asset.objects.filter(project=project, kind='flow', pk__in=flow_ids))
+            if len(flows) != len(flow_ids):
+                raise serializers.ValidationError({'data':'关联测试流程不存在或不属于当前项目'})
+            flows_by_id = {flow.pk: flow for flow in flows}
+
+            direct_ids = data.get('direct_case_ids', data.get('case_ids', []))
+            if not isinstance(direct_ids, list) or any(type(i) is not int for i in direct_ids) or len(direct_ids) > 1000:
+                raise serializers.ValidationError({'data':'direct_case_ids 必须为整数数组，最多 1000 条'})
+            if Asset.objects.filter(project=project, kind='case', pk__in=direct_ids).count() != len(set(direct_ids)):
+                raise serializers.ValidationError({'data':'补充用例不存在或不属于当前项目'})
+
+            has_ui_selection = bool(ui_flow_ids or direct_ui_case_ids)
+            if has_ui_selection and (flow_ids or direct_ids):
+                raise serializers.ValidationError({'data':'真实 UI 用例不能与模拟测试流程或补充用例混合'})
+
+            ordered_case_ids = []
+            flow_snapshots = []
+            for flow_id in flow_ids:
+                flow = flows_by_id[flow_id]
+                flow_case_ids = flow.data.get('case_ids', [])
+                if not isinstance(flow_case_ids, list) or any(type(i) is not int for i in flow_case_ids):
+                    raise serializers.ValidationError({'data':f'测试流程「{flow.name}」的用例配置无效'})
+                if Asset.objects.filter(project=project, kind='case', pk__in=flow_case_ids).count() != len(set(flow_case_ids)):
+                    raise serializers.ValidationError({'data':f'测试流程「{flow.name}」包含不存在或不属于当前项目的用例'})
+                ordered_case_ids.extend(flow_case_ids)
+                flow_snapshots.append({
+                    'id': flow.pk,
+                    'sourceFlowId': str(flow.pk),
+                    'name': flow.name,
+                    'priority': flow.priority,
+                    'tags': flow.data.get('tags', []) if isinstance(flow.data.get('tags', []), list) else [],
+                })
+            ordered_case_ids.extend(direct_ids)
+            data['direct_case_ids'] = direct_ids
+            data['case_ids'] = list(dict.fromkeys(ordered_case_ids))
+            data['flow_snapshots'] = flow_snapshots
+            data['ui_case_ids'] = []
+            data['direct_ui_case_ids'] = direct_ui_case_ids
+            data['ui_case_snapshots'] = []
+            data['ui_flow_snapshots'] = []
+            if has_ui_selection:
+                from .models import Entity, Resource
+                ui_flows = list(Entity.objects.filter(project=project, kind='ui_flow', pk__in=ui_flow_ids))
+                if len(ui_flows) != len(ui_flow_ids):
+                    raise serializers.ValidationError({'data':'关联 UI 测试流程不存在或不属于当前项目'})
+                ui_flows_by_id = {flow.pk: flow for flow in ui_flows}
+                ordered_ui_case_ids = []
+                ui_flow_snapshots = []
+                platforms = set()
+
+                direct_ui_cases = list(Entity.objects.filter(
+                    project=project, kind='ui_case', pk__in=direct_ui_case_ids
+                ))
+                if len(direct_ui_cases) != len(direct_ui_case_ids):
+                    raise serializers.ValidationError({'data':'关联 UI 用例不存在或不属于当前项目'})
+                cases_by_id = {case.pk: case for case in direct_ui_cases}
+
+                def validate_ui_case(case, platform):
+                    case_platform = case.config.get('platform')
+                    if case_platform not in {'app', 'web'} or (platform and case_platform != platform):
+                        raise serializers.ValidationError({'data':f'用例「{case.name}」的平台与测试计划不匹配'})
+                    if case.config.get('automation_status') == 'needs_mapping':
+                        if attrs.get('status', getattr(self.instance, 'status', 'draft')) == 'ready':
+                            raise serializers.ValidationError({'data':f'用例「{case.name}」尚未配置为可执行的 {case_platform} 用例'})
+                        return case_platform
+                    try:
+                        from .executors import validate_config
+                        validate_config('ui_case', case.config)
+                    except ValueError as exc:
+                        if attrs.get('status', getattr(self.instance, 'status', 'draft')) == 'ready':
+                            raise serializers.ValidationError({'data':{case.name:str(exc)}}) from exc
+                    if case.config.get('executor') == 'mobile-mcp' and attrs.get('status', getattr(self.instance, 'status', 'draft')) == 'ready' and not Resource.objects.filter(
+                        project=project, pk=case.config.get('mcp_resource_id'), kind='mcp', enabled=True, mode='live'
+                    ).exists():
+                        raise serializers.ValidationError({'data':'App 用例需关联已启用的 Mobile MCP 服务'})
+                    return case_platform
+
+                for case in direct_ui_cases:
+                    platforms.add(validate_ui_case(case, None))
+                for flow_id in ui_flow_ids:
+                    flow = ui_flows_by_id[flow_id]
+                    config = flow.config if isinstance(flow.config, dict) else {}
+                    platform = config.get('platform')
+                    case_ids = config.get('case_ids', [])
+                    if config.get('status') != 'ready' or not isinstance(case_ids, list) or not case_ids or any(type(i) is not int for i in case_ids):
+                        raise serializers.ValidationError({'data':f'UI 测试流程「{flow.name}」尚未就绪或未关联有效用例'})
+                    cases = list(Entity.objects.filter(project=project, kind='ui_case', pk__in=case_ids))
+                    if len(cases) != len(set(case_ids)):
+                        raise serializers.ValidationError({'data':f'UI 测试流程「{flow.name}」包含不存在或不属于当前项目的用例'})
+                    by_id = {case.pk: case for case in cases}
+                    for case_id in case_ids:
+                        case = by_id[case_id]
+                        validate_ui_case(case, platform)
+                        cases_by_id[case_id] = case
+                    platforms.add(platform)
+                    ordered_ui_case_ids.extend(case_ids)
+                    ui_flow_snapshots.append({'id':flow.pk,'name':flow.name,'platform':platform,'case_ids':case_ids})
+                ordered_ui_case_ids.extend(direct_ui_case_ids)
+                if len(platforms) != 1 or not platforms.issubset({'app','web'}):
+                    raise serializers.ValidationError({'data':'一个测试计划只能包含同一平台的 App 或 Web 流程'})
+                data['ui_case_ids'] = list(dict.fromkeys(ordered_ui_case_ids))
+                data['ui_case_snapshots'] = [
+                    {'id':case_id,'name':cases_by_id[case_id].name,
+                     'platform':cases_by_id[case_id].config.get('platform')}
+                    for case_id in data['ui_case_ids']
+                ]
+                data['ui_flow_snapshots'] = ui_flow_snapshots
+                data['inferred_type'] = next(iter(platforms))
+                data['case_ids'] = []
+                data['flow_snapshots'] = []
+            data.setdefault('execution_strategy', 'sequential')
+            if data['execution_strategy'] != 'sequential':
+                raise serializers.ValidationError({'data':'当前计划执行仅支持按顺序执行'})
+
+            environment_id = data.get('environment_id')
+            if environment_id is not None:
+                from .models import Entity
+                expected_kinds = ['ui_environment'] if has_ui_selection else ['environment', 'ui_environment']
+                if type(environment_id) is not int or not Entity.objects.filter(
+                        pk=environment_id, project=project, kind__in=expected_kinds).exists():
+                    raise serializers.ValidationError({'data':'执行环境不存在或不属于当前项目'})
+                environment = Entity.objects.get(pk=environment_id)
+                data['environment_key'] = environment.name
+            elif attrs.get('status', getattr(self.instance, 'status', 'draft')) == 'ready' and (flow_ids or has_ui_selection):
+                raise serializers.ValidationError({'data':'选择执行流程后，请先配置执行环境再将计划设为就绪'})
+
+            if attrs.get('status', getattr(self.instance, 'status', 'draft')) == 'ready':
+                if any(flow.status != 'ready' for flow in flows):
+                    raise serializers.ValidationError({'data':'计划就绪前，请先将所有关联测试流程设为就绪'})
+                if has_ui_selection and ui_flow_ids:
+                    ui_flows = list(Entity.objects.filter(project=project, kind='ui_flow', pk__in=ui_flow_ids))
+                    if any(flow.config.get('status') != 'ready' for flow in ui_flows):
+                        raise serializers.ValidationError({'data':'计划就绪前，请先将所有关联 UI 测试流程设为就绪'})
+                if data['case_ids'] and Asset.objects.filter(
+                        project=project, kind='case', pk__in=data['case_ids']).exclude(status='ready').exists():
+                    raise serializers.ValidationError({'data':'计划就绪前，请先将所有关联用例设为就绪'})
         return attrs
 
 class RunSerializer(serializers.ModelSerializer):

@@ -7,8 +7,36 @@ from typing import Any
 
 
 QUOTED_TEXT_PATTERN = re.compile(r'[“"「『](.+?)[”"」』]')
+QUOTED_INPUT_LABEL_PATTERN = re.compile(r'[“"「『]([^“"「」『』]+)[”"」』]\s*(?:输入框|文本框|密码框|编辑框|输入栏|文本域|输入区域)')
 VARIABLE_PATTERN = re.compile(r'\{\{\s*([\w.-]+)\s*\}\}')
 STEP_NUMBER_PATTERN = re.compile(r'^\d+[.、)）]\s*')
+DEFAULT_STEP_WAIT_SECONDS = 2
+WAITABLE_ACTIONS = {
+    'launch_app', 'tap', 'tap_field', 'tap_text', 'type_text', 'press_button', 'swipe',
+    'goto', 'click', 'fill', 'press', 'select', 'check', 'hover',
+}
+
+
+def add_default_wait_steps(steps: Any, seconds: int = DEFAULT_STEP_WAIT_SECONDS) -> list[dict[str, Any]]:
+    """Add a short settling delay after actions, preserving explicit waits and the 100-step cap."""
+    if not isinstance(steps, list):
+        return []
+
+    output: list[dict[str, Any]] = []
+    for index, step in enumerate(steps):
+        output.append(step)
+        if not isinstance(step, dict) or step.get('action') not in WAITABLE_ACTIONS:
+            continue
+
+        next_step = steps[index + 1] if index + 1 < len(steps) else None
+        if isinstance(next_step, dict) and next_step.get('action') in {'wait_seconds', 'wait_visible'}:
+            continue
+
+        remaining_steps = len(steps) - index - 1
+        if len(output) + remaining_steps < 100:
+            output.append({'action': 'wait_seconds', 'value': seconds})
+
+    return output
 
 
 def _split_sentences(value: Any) -> list[str]:
@@ -31,20 +59,39 @@ def _infer_app_input_variable(sentence: str) -> str:
     if '密码' in sentence:
         return 'valid_password'
     if '手机号' in sentence or '手机号码' in sentence:
-        return 'valid_phone_number'
+        return '手机号'
     if '验证码' in sentence:
         return 'valid_sms_code'
     return 'app_test_input'
+
+
+def _app_input_field_locator(sentence: str) -> dict[str, str] | None:
+    """Extract a visible field label so typing first focuses the intended control."""
+    target_match = QUOTED_TEXT_PATTERN.search(sentence)
+    target = target_match.group(1).strip() if target_match else ''
+    if target and VARIABLE_PATTERN.fullmatch(target):
+        target = ''
+    target = re.sub(r'(?:输入框|文本框|密码框|编辑框|输入栏|文本域|输入区域)$', '', target).strip()
+    if not target:
+        target = next((label for pattern, label in (
+            (r'手机号|手机号码', '手机号'), (r'密码', '密码'), (r'验证码', '验证码'))
+            if re.search(pattern, sentence)), '')
+    if '密码' in target:
+        return {'resource_id': 'password'}
+    return {'text': target} if target else None
 
 
 def _compile_app_input(sentence: str, unmapped: list[str]) -> dict[str, str]:
     """Map an App input clause and report values that need shared test data."""
     variable_match = VARIABLE_PATTERN.search(sentence)
     quoted_match = QUOTED_TEXT_PATTERN.search(sentence)
+    quoted_input_label = QUOTED_INPUT_LABEL_PATTERN.search(sentence)
     inferred_variable = _infer_app_input_variable(sentence)
 
     if variable_match:
         value = '{{' + variable_match.group(1).strip() + '}}'
+    elif quoted_input_label:
+        value = '{{' + inferred_variable + '}}'
     elif not quoted_match or VARIABLE_PATTERN.fullmatch(quoted_match.group(1).strip()):
         value = '{{' + inferred_variable + '}}'
     else:
@@ -110,6 +157,8 @@ def _compile_app_sentence(sentence: str, unmapped: list[str]) -> dict[str, Any]:
     """Apply the existing App-language precedence to one cleaned design clause."""
     if re.search(r'桌面图标|启动(?:应用|app)|进入\s*\{\{\s*程序入口', sentence, re.I):
         return {'action': 'launch_app'}
+    if re.search(r'勾选', sentence) and not re.search(r'不勾选|未勾选|取消勾选', sentence) and QUOTED_TEXT_PATTERN.search(sentence):
+        return _compile_app_click(sentence, unmapped)
     if re.search(r'点击|单击|选择|按下|确认授权', sentence):
         return _compile_app_click(sentence, unmapped)
     if re.search(r'输入|填写|键入|设置.{0,8}密码', sentence):
@@ -159,7 +208,15 @@ def compile_app_design_steps(design_steps: Any) -> tuple[list[dict[str, Any]], l
         for sentence in _split_sentences(design.get('action')):
             cleaned_sentence = _clean_step_text(sentence)
             if cleaned_sentence:
-                output.append(_compile_app_sentence(cleaned_sentence, unmapped))
+                if re.search(r'输入|填写|键入|设置.{0,8}密码', cleaned_sentence):
+                    locator = _app_input_field_locator(cleaned_sentence)
+                    if locator is None:
+                        unmapped.append(cleaned_sentence + '（需补充可定位的输入框标签）')
+                        continue
+                    output.append({'action': 'tap_field', 'locator': locator})
+                    output.append(_compile_app_input(cleaned_sentence, unmapped))
+                else:
+                    output.append(_compile_app_sentence(cleaned_sentence, unmapped))
         _append_expected_assertions(design, output, web=False)
 
     if output and output[0]['action'] != 'launch_app':

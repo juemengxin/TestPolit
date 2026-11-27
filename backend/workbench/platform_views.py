@@ -58,6 +58,74 @@ class EntityViewSet(ScopedViewSet):
         from .recording import recording_status
         return Response(recording_status(request.user))
     @action(detail=False,methods=['post'])
+    def recording_add_test_point(self,request):
+        from .recording import add_recording_test_point
+        try:
+            points=add_recording_test_point(request.user,str(request.data.get('session_id','')),
+                                            request.data.get('name'),request.data.get('expected',''))
+        except PermissionDenied:raise
+        except PermissionError as exc:raise PermissionDenied(str(exc)) from exc
+        except ValueError as exc:raise ValidationError(str(exc)) from exc
+        return Response({'test_points':points})
+    @action(detail=False,methods=['post'])
+    def recording_approve_test_point(self,request):
+        from .recording import approve_recording_test_point
+        try:
+            points=approve_recording_test_point(request.user,str(request.data.get('session_id','')),
+                                                request.data.get('index'))
+        except PermissionDenied:raise
+        except PermissionError as exc:raise PermissionDenied(str(exc)) from exc
+        except ValueError as exc:raise ValidationError(str(exc)) from exc
+        return Response({'test_points':points})
+    @action(detail=False,methods=['post'])
+    def recording_ai_action(self,request):
+        from .recording import perform_recording_ai_action
+        try:
+            result=perform_recording_ai_action(request.user,str(request.data.get('session_id','')),
+                                                request.data.get('action'),request.data.get('description'),
+                                                request.data.get('value',''),request.data.get('model_id'),
+                                                request.data.get('skill_source_id'))
+        except PermissionDenied:raise
+        except PermissionError as exc:raise PermissionDenied(str(exc)) from exc
+        except ValueError as exc:raise ValidationError(str(exc)) from exc
+        return Response(result)
+    @action(detail=False,methods=['post'])
+    def recording_snapshot_cases(self,request):
+        from .recording import generate_recording_snapshot_cases
+        try:
+            result=generate_recording_snapshot_cases(request.user,str(request.data.get('session_id','')),
+                                                     request.data.get('snapshot_index'),request.data.get('model_id'),
+                                                     request.data.get('skill_source_id'),request.data.get('count',10),
+                                                     request.data.get('case_skill_resource_id'))
+        except PermissionDenied:raise
+        except PermissionError as exc:raise PermissionDenied(str(exc)) from exc
+        except ValueError as exc:raise ValidationError(str(exc)) from exc
+        return Response(result,status=201)
+
+    @action(detail=False,methods=['post'])
+    def recording_snapshot(self,request):
+        from .recording import capture_recording_snapshot
+        try:
+            result=capture_recording_snapshot(request.user,str(request.data.get('session_id','')),
+                                               request.data.get('module'),request.data.get('func',''),
+                                               request.data.get('desc',''),request.data.get('model_id'),
+                                               request.data.get('skill_source_id'),
+                                               request.data.get('skill_resource_id'))
+        except PermissionDenied:raise
+        except PermissionError as exc:raise PermissionDenied(str(exc)) from exc
+        except ValueError as exc:raise ValidationError(str(exc)) from exc
+        return Response(result,status=201)
+    @action(detail=False,methods=['post'])
+    def recording_snapshot_save(self,request):
+        from .recording import save_recording_snapshot_points
+        try:
+            result=save_recording_snapshot_points(request.user,str(request.data.get('session_id','')),
+                                                   request.data.get('snapshot_index'))
+        except PermissionDenied:raise
+        except PermissionError as exc:raise PermissionDenied(str(exc)) from exc
+        except ValueError as exc:raise ValidationError(str(exc)) from exc
+        return Response(result)
+    @action(detail=False,methods=['post'])
     def recording_start(self,request):
         project=get_object_or_404(projects_for(request.user),pk=request.data.get('project'))
         from .recording import start_recording
@@ -194,11 +262,120 @@ class EntityViewSet(ScopedViewSet):
         if self.request.query_params.get('parent'): qs=qs.filter(parent_id=self.request.query_params['parent'])
         platform=self.request.query_params.get('platform')
         if platform in ['app','web']:
-            qs=qs.filter(kind='ui_case',config__platform=platform)
+            if self.request.query_params.get('kind') == 'test_case_module':
+                qs=qs.filter(config__platform=platform)
+            else:
+                qs=qs.filter(kind='ui_case',config__platform=platform)
         if self.request.query_params.get('kind')=='ui_case' or platform in ['app','web']:
             # UI 用例的维护顺序按最近编辑时间排列，避免 position 把较旧用例固定在前面。
             qs=qs.order_by('-updated_at','-id')
         return qs
+    @action(detail=True,methods=['post'])
+    def review_snapshot_point(self,request,pk=None):
+        module=self.get_object();require_write(request.user,module.project)
+        if module.kind!='test_case_module':raise ValidationError('请选择测试用例模块')
+        index=request.data.get('index')
+        points=module.config.get('snapshot_points',[])
+        if not isinstance(points,list):raise ValidationError('模块功能点数据无效，请先修复模块配置')
+        if type(index) is not int or index<0 or index>=len(points) or not isinstance(points[index],dict):
+            raise ValidationError('功能点序号无效，请刷新后重试')
+        point=points[index]
+        if point.get('platform') not in ('app','web') or point.get('platform')!=module.config.get('platform'):
+            raise ValidationError('功能点平台与当前模块不匹配')
+        if (not isinstance(point.get('name'),str) or not point['name'].strip()
+                or type(point.get('snapshot_index')) is not int or type(point.get('point_index')) is not int
+                or point.get('recording_id') is None):
+            raise ValidationError('功能点数据不完整，无法审核')
+        if point.get('review_status')!='approved':
+            from .snapshot_points import save_snapshot_module_points
+            approved={**point,'review_status':'approved'}
+            snapshot={'module':module.name,'func':point.get('function',''),
+                      'snapshot_index':point.get('snapshot_index')}
+            save_snapshot_module_points(module.project,request.user,snapshot,
+                                        [(point.get('point_index'),approved)],point['platform'],
+                                        point.get('recording_id'))
+        module.refresh_from_db()
+        return Response(self.get_serializer(module).data)
+
+    @action(detail=True,methods=['post'])
+    def delete_snapshot_point(self,request,pk=None):
+        module=self.get_object();require_write(request.user,module.project)
+        if module.kind!='test_case_module':raise ValidationError('请选择测试用例模块')
+        try:
+            from .snapshot_points import delete_snapshot_point
+            module,deleted_case_count=delete_snapshot_point(module,request.user,request.data.get('index'))
+        except ValueError as exc:raise ValidationError(str(exc)) from exc
+        return Response({'module':self.get_serializer(module).data,
+                         'deleted_case_count':deleted_case_count})
+
+    @action(detail=True,methods=['post'])
+    def generate_snapshot_cases(self,request,pk=None):
+        module=self.get_object();require_write(request.user,module.project)
+        if module.kind!='test_case_module':raise ValidationError('请选择测试用例模块')
+        platform=request.data.get('platform')
+        if platform not in ('app','web') or module.config.get('platform')!=platform:
+            raise ValidationError('所选平台与测试用例模块不匹配')
+        indices=request.data.get('point_indices')
+        if (not isinstance(indices,list) or not indices or
+                any(type(index) is not int for index in indices) or len(set(indices))!=len(indices)):
+            raise ValidationError('请选择有效功能点')
+        points=module.config.get('snapshot_points',[])
+        if not isinstance(points,list):raise ValidationError('模块功能点数据无效，请先修复模块配置')
+        if any(index<0 or index>=len(points) for index in indices):
+            raise ValidationError('功能点已变化，请刷新后重新选择')
+        selected=[points[index] for index in indices]
+        if any(not isinstance(point,dict) or point.get('platform')!=platform for point in selected):
+            raise ValidationError('所选功能点与当前平台不匹配')
+        if any(point.get('review_status')!='approved' for point in selected):
+            raise ValidationError('请先审核通过所选功能点')
+        if any(not isinstance(point.get('name'),str) or not point['name'].strip()
+               or not isinstance(point.get('expected',''),str) for point in selected):
+            raise ValidationError('所选功能点缺少有效名称或预期结果')
+        synthetic_points=[dict(point) for point in selected]
+        snapshot={'module':module.name,'module_id':module.pk,'func':'页面快照功能点','snapshot_index':1,
+                  'point_count':len(synthetic_points)}
+        try:
+            from .snapshot_cases import (UNASSOCIATED_CASE_ERROR, draft_snapshot_cases,
+                                         save_snapshot_cases)
+            model_id=request.data.get('model_id')
+            skill_source_id=request.data.get('skill_source_id')
+            case_skill_resource_id=request.data.get('case_skill_resource_id')
+            cases=[]
+            source=None
+
+            def generate_batch(point_indices, retry_unassociated=True):
+                nonlocal source
+                batch_points=[
+                    {**{key:value for key,value in synthetic_points[index].items()
+                        if key!='point_index'},'point_index':local_index}
+                    for local_index,index in enumerate(point_indices)
+                ]
+                batch_snapshot={**snapshot,'point_count':len(batch_points)}
+                try:
+                    _snapshot,_validated,batch_source,batch_cases=draft_snapshot_cases(
+                        module.project,batch_points,[batch_snapshot],1,model_id,skill_source_id,
+                        None,platform,case_skill_resource_id)
+                except ValueError as exc:
+                    if (retry_unassociated and len(point_indices)>1
+                            and str(exc)==UNASSOCIATED_CASE_ERROR):
+                        for index in point_indices:
+                            generate_batch([index],retry_unassociated=False)
+                        return
+                    raise
+                source=source or batch_source
+                for case in batch_cases:
+                    case['point_index']=point_indices[case['point_index']]
+                cases.extend(batch_cases)
+
+            # Let the selected skill choose the number of cases for each small point batch.
+            for start in range(0,len(synthetic_points),10):
+                batch_indices=list(range(start,min(start+10,len(synthetic_points))))
+                generate_batch(batch_indices)
+
+            result=save_snapshot_cases(module.project,request.user,snapshot,synthetic_points,
+                                       source,cases,platform)
+        except ValueError as exc:raise ValidationError(str(exc)) from exc
+        return Response(result,status=201)
     def perform_create(self,serializer):
         item=serializer.save(created_by=self.request.user)
         audit(self.request.user,item.project,'entity.create',item.pk)
@@ -208,9 +385,15 @@ class EntityViewSet(ScopedViewSet):
     def perform_destroy(self,item):
         require_write(self.request.user,item.project)
         if item.children.exists(): raise ValidationError('请先移动或删除子节点')
-        if item.kind=='module' and Asset.objects.filter(project=item.project,data__module_id=item.pk).exists(): raise ValidationError('模块下仍有用例')
+        if item.kind in ('module','test_case_module') and Asset.objects.filter(project=item.project,data__module_id=item.pk).exists(): raise ValidationError('模块下仍有用例')
         if item.kind=='ui_case' and any(item.pk in flow.config.get('case_ids',[]) for flow in Entity.objects.filter(project=item.project,kind='ui_flow').only('config')):
             raise ValidationError('此 UI 用例已关联测试流程，请先从流程中移除')
+        if item.kind=='ui_flow' and any(item.pk in plan.data.get('ui_flow_ids',[]) for plan in Asset.objects.filter(project=item.project,kind='plan').only('data')):
+            raise ValidationError('此 UI 测试流程已关联测试计划，请先从计划中移除')
+        if item.kind in ('environment','ui_environment') and any(
+            plan.data.get('environment_id')==item.pk for plan in Asset.objects.filter(project=item.project,kind='plan').only('data')
+        ):
+            raise ValidationError('此执行环境已关联测试计划，请先从计划中移除')
         audit(self.request.user,item.project,'entity.delete',item.pk);item.delete()
     @action(detail=True,methods=['post'])
     @transaction.atomic
@@ -235,11 +418,15 @@ class EntityViewSet(ScopedViewSet):
         if case.kind!='ui_case' or case.config.get('platform') not in ['app','web']:raise ValidationError('请选择 App 或 Web UI 用例')
         if case.config.get('automation_status')!='needs_mapping' and not (request.data.get('refresh') is True and case.config.get('verification_status')=='unverified'):
             return Response({'id':case.pk,'status':case.config.get('automation_status'),'converted':False})
-        from .ui_steps import compile_app_design_steps,compile_app_video_design_steps,compile_web_design_steps
-        config=case.config.copy()
+        from .ui_steps import (add_default_wait_steps, compile_app_design_steps, compile_app_video_design_steps,
+                               compile_web_design_steps)
+        from .snapshot_cases import prepare_snapshot_case_config
+        try:config=prepare_snapshot_case_config(case)
+        except ValueError as exc:raise ValidationError(str(exc)) from exc
         if config.get('platform')=='app' and config.get('recording_method')=='vision-video-analysis':steps,unmapped=compile_app_video_design_steps(config.get('design_steps',[]))
         elif config.get('platform')=='app':steps,unmapped=compile_app_design_steps(config.get('design_steps',[]))
         else:steps,unmapped=compile_web_design_steps(config.get('design_steps',[]))
+        steps=add_default_wait_steps(steps)
         if config.get('recording_method')=='vision-video-analysis' and unmapped:
             raise ValidationError('视频识别步骤仍需补充：'+'；'.join(unmapped[:5]))
         if not steps:raise ValidationError('未能从设计步骤中生成可执行动作')
@@ -287,6 +474,8 @@ class EntityViewSet(ScopedViewSet):
         skill_names=['web-app-test-execution']
         skill_snapshots=list(Resource.objects.filter(project=flow.project,kind='skill',enabled=True,name__in=skill_names).values('id','name','description','settings'))
         payload={'entity_ids':ids,'environment_id':environment_id,'preparation_data':preparation,
+                 'flow_snapshot':{'id':flow.pk,'name':flow.name,'platform':platform,'priority':flow.config.get('priority','P1'),
+                                  'tags':flow.config.get('tags',[]),'ordered_case_ids':ids},
                  'snapshots':[{'id':case.pk,'kind':case.kind,'name':case.name,'content':case.content,'config':case.config,'version':case.version} for case in cases],
                  'skill_snapshots':skill_snapshots}
         job=Job.objects.create(project=flow.project,kind='ui',name='UI 测试流程 · '+flow.name,mode=mode,payload=payload,
@@ -603,7 +792,8 @@ class JobViewSet(ScopedViewSet):
             raise ValidationError('用例已被其他操作修改，请重新分析最新执行结果')
         repaired_config=_preserve_sensitive_config(case.config,output['repair_config'])
         from .executors import validate_config
-        try:validate_config(source.kind,repaired_config)
+        validation_kind='ui_case' if source.kind=='ui' else source.kind
+        try:validate_config(validation_kind,repaired_config)
         except ValueError as exc:raise ValidationError({'repair_config':str(exc)})
         if source.kind=='ui' and repaired_config.get('platform')!=case.config.get('platform'):
             raise ValidationError('修复不得更改 UI 用例平台类型')
@@ -699,7 +889,7 @@ def system(request):
         ids=value.get('global_knowledge_ids',[])
         if not isinstance(ids,list) or Entity.objects.filter(kind='knowledge',pk__in=ids).count()!=len(set(ids)):raise ValidationError('无效知识库')
         item.value={'audit_retention_days':days,'available_version':str(value.get('available_version','2.0.0'))[:20],'global_knowledge_ids':ids};item.save();audit(request.user,None,'system.update','platform')
-    return Response({'current_version':'2.0.0',**item.value,'adapters':{'llm':'OpenAI-compatible / LangChain','workflow':'LangGraph','api':'httpx','ui':'Playwright Chromium','mcp':'Streamable HTTP JSON-RPC','embedding':'local-hash-256 / OpenAI-compatible'}})
+    return Response({'current_version':'2.0.0',**item.value,'adapters':{'llm':'OpenAI-compatible / LangChain','workflow':'LangGraph','api':'httpx','ui':'Playwright Google Chrome','mcp':'Streamable HTTP JSON-RPC','embedding':'local-hash-256 / OpenAI-compatible'}})
 
 @api_view(['GET'])
 def audit_events(request):

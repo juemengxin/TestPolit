@@ -2,13 +2,14 @@
 import {ref,onMounted} from 'vue'
 import {ElMessage,ElMessageBox} from 'element-plus'
 import {api,fmt} from '../api'
+import {apiErrorMessage} from '../errors'
 import {useWorkspace} from '../store'
 import Icon from '../components/Icon.vue'
 const store=useWorkspace(),items=ref<any[]>([]),total=ref(0),page=ref(1),search=ref(''),dialog=ref(false),saving=ref(false),form=ref<any>({}),memberProject=ref<any>(null),members=ref<any[]>([]),memberForm=ref({username:'',role:'viewer'})
 async function load(){const {data}=await api.get('projects/',{params:{search:search.value,page:page.value}});items.value=data.results;total.value=data.count}
 function edit(item?:any){form.value=item?{...item}:{name:'',key:'',description:''};dialog.value=true}
 async function save(){if(!form.value.name||!form.value.key){ElMessage.warning('请填写项目名称和标识');return}saving.value=true;try{const {data}=await(form.value.id?api.patch(`projects/${form.value.id}/`,form.value):api.post('projects/',form.value));dialog.value=false;await store.loadProjects();store.projectId=data.id;await load();ElMessage.success('项目已保存')}finally{saving.value=false}}
-async function remove(p:any){try{await ElMessageBox.confirm(`将永久删除「${p.name}」及其全部配置、资产和报告，是否继续？`,'删除项目',{type:'warning',confirmButtonText:'确认删除'})}catch{return}await api.delete(`projects/${p.id}/`);await store.loadProjects();if(items.value.length===1&&page.value>1)page.value--;load()}
+async function remove(p:any){try{await ElMessageBox.confirm(`将永久删除「${p.name}」及其全部配置、资产和报告，是否继续？`,'删除项目',{type:'warning',confirmButtonText:'确认删除'})}catch{return}try{await api.delete(`projects/${p.id}/`)}catch(error:unknown){ElMessage.error(apiErrorMessage(error,'删除项目失败'));return}await store.loadProjects();if(items.value.length===1&&page.value>1)page.value--;await load();ElMessage.success('项目已删除')}
 async function showMembers(p:any){memberProject.value=p;members.value=(await api.get(`projects/${p.id}/members/`)).data}
 async function addMember(){if(!memberForm.value.username)return;await api.post(`projects/${memberProject.value.id}/members/`,memberForm.value);memberForm.value.username='';await showMembers(memberProject.value);ElMessage.success('成员权限已更新')}
 async function removeMember(m:any){await api.delete(`projects/${memberProject.value.id}/members/`,{data:{username:m.username}});showMembers(memberProject.value)}

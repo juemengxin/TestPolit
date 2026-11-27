@@ -1,6 +1,13 @@
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { apiErrorMessage } from './errors'
+
+declare module 'axios' {
+  interface AxiosRequestConfig<D = any> {
+    suppressGlobalErrorToast?: boolean
+  }
+}
+
 export const api = axios.create({ baseURL: '/api/', xsrfCookieName:'csrftoken', xsrfHeaderName:'X-CSRFToken', withCredentials:true })
 api.interceptors.response.use(r=>r, error=>{
   if (error.response?.status === 401) {
@@ -8,6 +15,7 @@ api.interceptors.response.use(r=>r, error=>{
     ElMessage.error('身份认证信息未提供或登录已过期，请重新登录。')
     return Promise.reject(error)
   }
+  if (error.config?.suppressGlobalErrorToast) return Promise.reject(error)
   const message = apiErrorMessage(error, '无法连接服务，请确认后端已启动')
   ElMessage.error(message.slice(0,240))
   return Promise.reject(error)

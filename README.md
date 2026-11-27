@@ -33,7 +33,7 @@
 | --- | --- |
 | 🧠 **AI 生成用例，不是一次性 Prompt** | LangGraph 编排「检索上下文 → 生成 → 覆盖检查 → 优化 → JSON 校验」，按需求逐节点拆解，再按六类维度生成单校验点用例，并记录覆盖缺口。 |
 | 🔁 **测试闭环** | 需求 → 用例 → 计划 / 流程 → 执行 → 报告 → 失败分诊 → 修复后重试，全程可追溯。 |
-| 🌐 **接口 + Web + App 三端自动化** | OpenAPI 同步与断言、平台内 Chromium 录制 / Playwright Trace、Android 真机（Mobile MCP）与录屏转用例。 |
+| 🌐 **接口 + Web + App 三端自动化** | OpenAPI 同步与断言、平台内 Chromium 操作录制与 SNAP、Android 真机（Mobile MCP）与页面 SNAP、受白名单约束的 HTTP(S) 流量录制、Playwright Trace 与录屏转用例。 |
 | 🔌 **模型 / Skill / MCP / Agent 可插拔** | 兼容 OpenAI 协议的模型，声明式 Skill，远程 Streamable HTTP MCP，工具调用逐次审批。 |
 | 🛡️ **默认安全** | 外呼目标精确白名单、凭据 Fernet 加密且不回传、日志脱敏、项目级 RBAC、全量审计。 |
 | 🧪 **模拟模式开箱即用** | 不配置任何模型也能完整体验；所有模拟结果都会明确标注，不会冒充真实执行。 |
@@ -77,8 +77,8 @@ flowchart LR
 | **AI 智能工作室** | 用例生成 / 优化、需求评审、需求拆分、失败分析；Prompt 模板与策略；Token 用量与完整任务追踪 |
 | **知识库** | 文档分块、本地哈希向量或真实嵌入模型、可选 Reranker、按项目隔离检索并标注引用 |
 | **测试用例** | 功能模块、等级、步骤 / 预期；列表与思维导图视图；拖拽归类；CSV / JSON 导入导出；测试套件 |
-| **接口自动化** | OpenAPI 同步、环境 / Header / 变量、前后置函数、变量提取、HTTP 与数据库只读断言、批量执行 |
-| **UI 自动化（Web）** | 平台内 Chromium 录制、导入 Playwright Trace、1–20 轮稳定性回放，每轮保存截图、WebM 视频、Trace |
+| **接口自动化** | OpenAPI 同步、环境 / Header / 变量、前后置函数、变量提取、HTTP 与数据库只读断言、批量执行；支持白名单 HTTP(S) 流量录制并脱敏归档 |
+| **UI 自动化（Web）** | 平台内 Chromium 录制、页面结构与截图 SNAP、导入 Playwright Trace、1–20 轮稳定性回放，每轮保存截图、WebM 视频、Trace |
 | **UI 自动化（App）** | 通过 Mobile MCP 连接 Android 真机点选录制；或上传录屏，由视觉模型抽关键帧生成待复核用例 |
 | **数据准备** | 生成 JSON 或 SQLite / MySQL / PostgreSQL INSERT；按示例或按范围随机，单次 1–1000 条 |
 | **执行与报告** | 提交即返回 202，由独立 Worker 执行；可取消；报告保存资产快照，原用例改了也不影响历史报告 |

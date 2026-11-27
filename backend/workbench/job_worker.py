@@ -32,6 +32,8 @@ SAFE_UI_ERROR_PREFIXES=(
     'URL 必须为不含凭据的 HTTP(S) 地址','UI base_url 必填','UI 需配置',
     '不支持的 UI 操作','重复回放次数必须','卡顿阈值必须',
     '移动端与浏览器 UI 用例需分开执行','执行前准备数据必须为 JSON 对象',
+    'Huace CLI','宿主机未安装 Huace Android CLI','宿主机控制器未启动',
+    '请选择平台模型管理中已启用并验证通过的模型',
 )
 
 def safe_ui_error(exc):
@@ -193,7 +195,7 @@ def execute_job(job):
         elif type(exc).__name__ in {'OpenAIConnectionError','APIConnectionError'}:
             safe='无法连接模型服务；请检查模型地址和本机代理是否已启动且后台 Worker 可访问'
         elif type(exc).__name__ in {'OpenAITimeoutError','APITimeoutError'}:
-            safe='模型响应超时；请检查服务响应速度或稍后重试。需求规则将按目标模块分批提取'
+            safe='模型响应超时；本次任务未完成，未生成分析结果。请稍后重试或改用响应更快的模型。'
         elif isinstance(exc,ValueError) and str(exc).startswith(('模型未返回','模型返回的结构','模型遗漏','模型未能','模型功能','模型连续','模型未生成','用例缺少','用例必须','每条用例','所选需求','所选模型','目标模块','需求文档')):
             safe=str(exc)[:200]
         elif job.kind=='app_video' and isinstance(exc,ValueError) and str(exc).startswith(('视频','无法读取视频','无法从视频','后台 Worker','视觉模型')):

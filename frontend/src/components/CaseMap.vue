@@ -5,8 +5,8 @@ import {useWorkspace} from '../store'
 import {ElMessage,ElMessageBox} from 'element-plus'
 import Icon from './Icon.vue'
 const store=useWorkspace(),modules=ref<any[]>([]),cases=ref<any[]>([]),dragged=ref<any>(null),emit=defineEmits(['edit','changed'])
-async function load(){[modules.value,cases.value]=await Promise.all([allPages('entities/',{project:store.projectId,kind:'module'}),allPages('assets/',{project:store.projectId,kind:'case'})])}
-async function addModule(){let value;try{value=(await ElMessageBox.prompt('输入模块名称','创建模块')).value}catch{return}await api.post('entities/',{project:store.projectId,kind:'module',name:value,config:{}});load()}
+async function load(){const [regularModules,testCaseModules,caseItems]=await Promise.all([allPages('entities/',{project:store.projectId,kind:'module'}),allPages('entities/',{project:store.projectId,kind:'test_case_module'}),allPages('assets/',{project:store.projectId,kind:'case'})]);modules.value=[...regularModules,...testCaseModules];cases.value=caseItems}
+async function addModule(){let value;try{value=(await ElMessageBox.prompt('输入模块名称','创建模块')).value}catch{return}await api.post('entities/',{project:store.projectId,kind:'test_case_module',name:value,config:{source:'manual',snapshot_points:[]}});load()}
 async function drop(id:number|null){if(!dragged.value)return;await api.patch(`assets/${dragged.value.id}/`,{data:{...dragged.value.data,module_id:id}});dragged.value=null;ElMessage.success('用例已移动到模块');load();emit('changed')}
 watch(()=>store.projectId,load,{immediate:true})
 defineExpose({load})

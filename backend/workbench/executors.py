@@ -1,10 +1,14 @@
-import json, os, re, time, uuid, sqlite3
+import json, os, re, time, uuid, sqlite3, threading
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 from django.conf import settings
 from django.core.files import File
 from .models import Entity, Artifact, Resource
 from .security import allowed_url, decrypt, redact
+
+_MCP_SESSION_CACHE = {}
+_MCP_SESSION_LOCKS = {}
+_MCP_SESSION_LOCKS_GUARD = threading.Lock()
 
 def validate_config(kind,config):
     if not isinstance(config,dict):raise ValueError('配置必须为对象')
@@ -33,6 +37,14 @@ def validate_config(kind,config):
             if not isinstance(operations,list) or len(operations)>100:raise ValueError(f'{field} 必须为最多 100 条的数组')
             _validate_operations(operations)
     if kind=='ui_case':
+        test_points=config.get('test_points',[])
+        if not isinstance(test_points,list) or len(test_points)>100:
+            raise ValueError('测试功能点必须为最多 100 条的数组')
+        for point in test_points:
+            if (not isinstance(point,dict) or set(point)-{'name','expected'} or
+                    not isinstance(point.get('name'),str) or not point['name'].strip() or len(point['name'])>200 or
+                    not isinstance(point.get('expected',''),str) or len(point.get('expected',''))>500):
+                raise ValueError('每个测试功能点需填写 1–200 个字符的名称，预期结果最多 500 个字符')
         if config.get('executor')=='mobile-mcp':
             if not isinstance(config.get('package_name'),str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+',config['package_name']):raise ValueError('移动 UI 用例需配置有效 package_name')
             if not isinstance(config.get('device_id'),str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}',config['device_id']):raise ValueError('移动 UI 用例需配置 device_id')
@@ -40,7 +52,7 @@ def validate_config(kind,config):
             steps=config.get('steps',[])
             if not isinstance(steps,list) or not 1<=len(steps)<=100:raise ValueError('移动 UI 需配置 1–100 个步骤')
             for step in steps:
-                if not isinstance(step,dict) or step.get('action') not in ['launch_app','tap','tap_field','tap_text','type_text','press_button','swipe','wait_seconds','assert_text','screenshot']:
+                if not isinstance(step,dict) or step.get('action') not in ['launch_app','tap','tap_field','tap_text','type_text','press_button','swipe','wait_seconds','assert_text','assert_checked','assert_foreground_app','screenshot']:
                     raise ValueError('移动 UI 步骤类型无效或暂不支持')
                 if step['action']=='tap_text' and (not isinstance(step.get('value'),str) or not step['value'].strip() or len(step['value'])>200):
                     raise ValueError('按文案点击需填写 1–200 个字符的可见文本')
@@ -52,6 +64,17 @@ def validate_config(kind,config):
                         raise ValueError('字段定位需填写资源 ID、无障碍描述或文本')
                 if step['action']=='assert_text' and (not isinstance(step.get('value'),str) or not step['value'].strip() or len(step['value'])>200):
                     raise ValueError('文本断言需填写预期文案')
+                if step['action']=='assert_checked':
+                    locator=step.get('locator')
+                    if (not isinstance(locator,dict) or set(locator)-{'resource_id','content_desc','text'} or
+                            any(not isinstance(value,str) or len(value)>500 for value in locator.values()) or
+                            not any(value.strip() for value in locator.values()) or type(step.get('expected_checked')) is not bool):
+                        raise ValueError('勾选状态断言需提供控件定位和预期状态')
+                if step['action']=='assert_foreground_app' and (
+                    not isinstance(step.get('value'),str) or
+                    not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+',step['value'])
+                ):
+                    raise ValueError('前台应用断言需填写有效包名')
                 if step['action']=='tap':
                     ref=step.get('ref','').strip() if isinstance(step.get('ref',''),str) else ''
                     x,y=step.get('x'),step.get('y')
@@ -72,6 +95,9 @@ def validate_config(kind,config):
         for step in steps:
             if not isinstance(step,dict) or step.get('action') not in ['goto','click','fill','press','wait_visible','wait_seconds','assert_text','assert_visible','assert_url','select','check','hover','screenshot']:raise ValueError('不支持的 UI 操作，不允许执行任意代码')
             if step['action']=='wait_seconds' and (type(step.get('value')) is not int or not 0<=step['value']<=60):raise ValueError('等待时长须为 0–60 秒')
+            if step['action']=='assert_text' and (not isinstance(step.get('value'),str) or not step['value'].strip() or ('selector' in step and (not isinstance(step.get('selector'),str) or not step['selector'].strip()))):raise ValueError('文案断言需填写预期文本；目标定位器可留空并默认检查页面正文')
+            if step['action']=='assert_visible' and (not isinstance(step.get('selector'),str) or not step['selector'].strip()):raise ValueError('可见性断言需填写目标定位器')
+            if step['action']=='assert_url' and (not isinstance(step.get('value'),str) or not step['value'].strip()):raise ValueError('地址断言需填写预期 URL 或片段')
 
 def _validate_operations(operations):
     """Keep AI-edited hooks within the executor's declarative, non-code operation set."""
@@ -88,10 +114,11 @@ def json_path(data,path):
         if part: data=data[int(part)] if isinstance(data,list) else data[part]
     return data
 
-def interpolate(value,variables):
-    if isinstance(value,dict):return {k:interpolate(v,variables) for k,v in value.items()}
-    if isinstance(value,list):return [interpolate(v,variables) for v in value]
+def interpolate(value,variables,_resolving=None):
+    if isinstance(value,dict):return {k:interpolate(v,variables,_resolving) for k,v in value.items()}
+    if isinstance(value,list):return [interpolate(v,variables,_resolving) for v in value]
     if not isinstance(value,str):return value
+    resolving=set() if _resolving is None else _resolving
     def replace(match):
         name=match.group(1)
         if name.startswith('secret:'):
@@ -99,7 +126,9 @@ def interpolate(value,variables):
             if env_name not in os.environ:raise ValueError('缺少服务端环境密钥引用')
             return os.environ[env_name]
         if name not in variables:raise ValueError('缺少依赖变量：'+name)
-        return str(variables[name])
+        if name in resolving:raise ValueError('环境变量存在循环引用：'+name)
+        if len(resolving)>=100:raise ValueError('环境变量引用层级超过 100 层')
+        return str(interpolate(str(variables[name]),variables,resolving|{name}))
     return re.sub(r'\{\{([\w:.-]+)\}\}',replace,value)
 
 def functions(ops,variables):
@@ -210,6 +239,9 @@ def run_ui(job,record):
     if mobile_cases:
         if len(mobile_cases)!=len(job.payload['snapshots']):raise ValueError('移动端与浏览器 UI 用例需分开执行')
         env=Entity.objects.get(project=job.project,pk=job.payload['environment_id'],kind='ui_environment').config if job.payload.get('environment_id') else {}
+        if job.payload.get('ui_executor') == 'huace-android-cli' and any(
+                '{{secret:' in json.dumps(item['config'], ensure_ascii=False) for item in mobile_cases):
+            raise ValueError('Huace CLI 不支持把服务端密钥引用放入命令行输入步骤；请使用 Mobile MCP 执行器')
         for item in mobile_cases:
             variables=dict(env.get('variables',{}))
             for data in Entity.objects.filter(project=job.project,kind='ui_data',pk__in=item['config'].get('data_ids',[])):
@@ -220,6 +252,8 @@ def run_ui(job,record):
             variables=prepare_variables(job,variables,record)
             item['config']=interpolate(item['config'],variables)
         if job.mode=='simulation':return {'mode':'simulation','skills_used':skill_names,'cases':[{'id':x['id'],'name':x['name'],'status':'skipped','detail':'模拟模式未连接移动设备'} for x in job.payload['snapshots']]}
+        if job.payload.get('ui_executor') == 'huace-android-cli':
+            return run_huace_android_ui(job,record,skill_names)
         return run_mobile_ui(job,record,skill_names)
     env=Entity.objects.get(project=job.project,pk=job.payload['environment_id'],kind='ui_environment').config if job.payload.get('environment_id') else {}
     repeat_count=job.payload.get('repeat_count',1)
@@ -336,13 +370,48 @@ def run_ui(job,record):
 
 def run_mobile_ui(job,record,skill_names):
     import tempfile
-    from .mobile_tools import capture_screen, assert_app_text, resolve_screen_element
+    from .mobile_tools import (capture_screen, assert_app_text, assert_screen_checked,
+                               assert_foreground_app, resolve_screen_element, screen_structure_error)
     results=[]
     with tempfile.TemporaryDirectory(prefix='testpilot-mobile-ui-') as tmp:
         for index,item in enumerate(job.payload['snapshots']):
-            config=item['config'];validate_config('ui_case',config)
-            resource=Resource.objects.get(pk=config['mcp_resource_id'],project=job.project,kind='mcp',enabled=True,mode='live')
-            device=config['device_id'];package=config['package_name'];steps=[]
+            config=item.get('config') if isinstance(item.get('config'),dict) else {}
+            device=config.get('device_id','');package=config.get('package_name','');steps=[]
+            try:
+                validate_config('ui_case',config)
+                resource=Resource.objects.get(pk=config['mcp_resource_id'],project=job.project,
+                                              kind='mcp',enabled=True,mode='live')
+            except Exception as exc:
+                error=(str(exc)[:300] if isinstance(exc,ValueError)
+                       else 'Mobile MCP 服务资源不可用，请检查服务配置')
+                results.append({'id':item.get('id'),'name':item.get('name',''),'status':'failed',
+                                'verification_status':config.get('verification_status','unverified'),
+                                'device_id':device,'package_name':package,
+                                'steps':[{'index':0,'action':'validate_config','status':'failed','error':error}]})
+                record('mobile_ui_result','用例配置校验失败；已继续处理批次中的其他用例',
+                       min(95,int((index+1)/len(job.payload['snapshots'])*95)),{'cases':results})
+                continue
+            try:
+                # Each case must start without a prior system dialog or app screen.
+                back=mcp_request(resource,'tools/call',{'name':'mobile_press_button',
+                    'arguments':{'device':device,'button':'BACK'}})
+                if back.get('isError'):
+                    raise ValueError('Android 返回键操作失败，无法清理上一用例状态')
+                stopped=mcp_request(resource,'tools/call',{'name':'mobile_terminate_app',
+                    'arguments':{'device':device,'packageName':package}})
+                if stopped.get('isError'):
+                    raise ValueError('App 进程清理失败，无法隔离当前用例')
+            except Exception as exc:
+                error=str(exc)[:300] if isinstance(exc,ValueError) else '移动端设备状态清理失败'
+                results.append({'id':item.get('id'),'name':item.get('name',''),'status':'failed',
+                                'verification_status':config.get('verification_status','unverified'),
+                                'device_id':device,'package_name':package,
+                                'steps':[{'index':0,'action':'reset_app','status':'failed','error':error}]})
+                record('mobile_ui_result','设备状态隔离失败；已继续处理批次中的其他用例',
+                       min(95,int((index+1)/len(job.payload['snapshots'])*95)),{'cases':results})
+                continue
+            app_launched_at=None
+            first_field_resolved=False
             for number,step in enumerate(config['steps']):
                 action=step['action'];started=time.monotonic()
                 record('mobile_ui',f'用例 {item["id"]} 步骤 {number+1}：{action}',min(90,int((index+number/len(config['steps']))/len(job.payload['snapshots'])*90)))
@@ -351,12 +420,15 @@ def run_mobile_ui(job,record,skill_names):
                     if action=='launch_app':
                         response=mcp_request(resource,'tools/call',{'name':'mobile_launch_app','arguments':{'device':device,'packageName':package}})
                         if response.get('isError'):raise ValueError('应用启动失败')
+                        app_launched_at=time.monotonic()
+                        first_field_resolved=False
                     elif action=='tap':
                         args={'device':device}
                         if step.get('ref'):
                             current=mcp_request(resource,'tools/call',{'name':'mobile_list_elements_on_screen','arguments':{'device':device,'format':'text'}})
                             current_text='\n'.join(part.get('text','') for part in current.get('content',[]) if part.get('type')=='text')
-                            if current.get('isError') or not re.search(rf'(?<![A-Za-z0-9_]){re.escape(step["ref"])}(?=\s|$)',current_text):
+                            if current.get('isError'):raise screen_structure_error(current)
+                            if not re.search(rf'(?<![A-Za-z0-9_]){re.escape(step["ref"])}(?=\s|$)',current_text):
                                 raise ValueError('目标元素 ref 已失效或当前页面不可见，请重新读取页面元素')
                             args['ref']=step['ref']
                         else:
@@ -366,7 +438,7 @@ def run_mobile_ui(job,record,skill_names):
                     elif action=='tap_text':
                         current=mcp_request(resource,'tools/call',{'name':'mobile_list_elements_on_screen','arguments':{'device':device,'format':'text'}})
                         current_text='\n'.join(part.get('text','') for part in current.get('content',[]) if part.get('type')=='text')
-                        if current.get('isError'):raise ValueError('页面结构读取失败')
+                        if current.get('isError'):raise screen_structure_error(current)
                         target=step['value'];ref=None
                         for line in current_text.splitlines():
                             if target in line:
@@ -376,10 +448,26 @@ def run_mobile_ui(job,record,skill_names):
                         response=mcp_request(resource,'tools/call',{'name':'mobile_click_on_screen_at_coordinates','arguments':{'device':device,'ref':ref}})
                         if response.get('isError'):raise ValueError('点击操作失败')
                     elif action=='tap_field':
-                        current=mcp_request(resource,'tools/call',{'name':'mobile_list_elements_on_screen','arguments':{'device':device,'format':'text'}})
-                        current_text='\n'.join(part.get('text','') for part in current.get('content',[]) if part.get('type')=='text')
-                        if current.get('isError'):raise ValueError('页面结构读取失败')
-                        ref=resolve_screen_element(current_text,step['locator'])
+                        # Android may still show its launch animation immediately after
+                        # mobile_launch_app acknowledges. Wait without adding synthetic
+                        # recording steps, then poll only the first locator until the
+                        # home screen exposes its accessibility fields.
+                        startup_deadline=None
+                        if app_launched_at is not None and not first_field_resolved:
+                            startup_deadline=app_launched_at+15
+                            remaining_startup_wait=5-(time.monotonic()-app_launched_at)
+                            if remaining_startup_wait>0:time.sleep(remaining_startup_wait)
+                        while True:
+                            current=mcp_request(resource,'tools/call',{'name':'mobile_list_elements_on_screen','arguments':{'device':device,'format':'text'}})
+                            current_text='\n'.join(part.get('text','') for part in current.get('content',[]) if part.get('type')=='text')
+                            if current.get('isError'):raise screen_structure_error(current)
+                            try:
+                                ref=resolve_screen_element(current_text,step['locator'])
+                                first_field_resolved=True
+                                break
+                            except ValueError as exc:
+                                if startup_deadline is None or time.monotonic()>=startup_deadline or '当前页面无法唯一匹配' not in str(exc):raise
+                                time.sleep(0.5)
                         response=mcp_request(resource,'tools/call',{'name':'mobile_click_on_screen_at_coordinates','arguments':{'device':device,'ref':ref}})
                         if response.get('isError'):raise ValueError('点击操作失败')
                     elif action=='type_text':
@@ -395,11 +483,30 @@ def run_mobile_ui(job,record,skill_names):
                         time.sleep(step['value'])
                     elif action=='assert_text':
                         response=mcp_request(resource,'tools/call',{'name':'mobile_list_elements_on_screen','arguments':{'device':device,'format':'text'}})
-                        if response.get('isError'):raise ValueError('页面结构读取失败')
+                        if response.get('isError'):raise screen_structure_error(response)
                         observed='\n'.join(part.get('text','') for part in response.get('content',[]) if part.get('type')=='text')
                         expected=step['value'];result['expected']=expected
                         try:
                             assert_app_text(observed, package, expected)
+                        except ValueError as exc:
+                            raise AssertionError(str(exc)) from exc
+                    elif action=='assert_checked':
+                        response=mcp_request(resource,'tools/call',{'name':'mobile_list_elements_on_screen','arguments':{'device':device,'format':'text'}})
+                        if response.get('isError'):raise screen_structure_error(response)
+                        observed='\n'.join(part.get('text','') for part in response.get('content',[]) if part.get('type')=='text')
+                        expected=step['expected_checked']
+                        result['expected']='已勾选' if expected else '未勾选'
+                        try:
+                            assert_screen_checked(observed,step['locator'],expected)
+                        except ValueError as exc:
+                            raise AssertionError(str(exc)) from exc
+                    elif action=='assert_foreground_app':
+                        response=mcp_request(resource,'tools/call',{'name':'mobile_get_foreground_app','arguments':{'device':device}})
+                        if response.get('isError'):raise screen_structure_error(response)
+                        observed='\n'.join(part.get('text','') for part in response.get('content',[]) if part.get('type')=='text')
+                        expected=step['value'];result['expected']=expected
+                        try:
+                            assert_foreground_app(observed,expected)
                         except ValueError as exc:
                             raise AssertionError(str(exc)) from exc
                     elif action=='screenshot':
@@ -429,6 +536,103 @@ def run_mobile_ui(job,record,skill_names):
             record('mobile_ui_result','移动端 UI 执行结果已保存',min(95,int((index+1)/len(job.payload['snapshots'])*95)),{'cases':results})
     return {'cases':results,'summary':summary(results),'mode':'live','executor':'mobile-mcp','skills_used':skill_names}
 
+
+def run_huace_android_ui(job,record,skill_names):
+    """Run App steps through the host Huace CLI and retain standard report evidence."""
+    from .huace_android_control import huace_android_request, HuaceAndroidControllerUnavailable
+    from .model_client import require_verified_model
+    from .model_options import require_chat_compatible
+
+    items=job.payload['snapshots']
+    task_id=None
+    try:
+        model=Resource.objects.filter(project=job.project,pk=job.payload.get('model_id'),kind='model',enabled=True,mode='live').first()
+        if not model:raise ValueError('Huace CLI 需要从平台模型配置中选择已启用且验证通过的模型')
+        require_verified_model(model)
+        require_chat_compatible(model)
+        allowed_url(model.endpoint)
+        api_key=decrypt(model)
+        if not api_key:raise ValueError('Huace CLI 需要所选平台模型配置 API Key')
+        request_payload={'cases':[{'id':item['id'],'name':item['name'],'config':item['config']} for item in items],
+            'model':{'api_key':api_key,'base_url':model.endpoint,'model_name':model.settings.get('model_name') or 'qwen-vl-max'}}
+        response=huace_android_request('submit',payload=request_payload)
+        task_id=response.get('id')
+        if not isinstance(task_id,str) or not re.fullmatch(r'[a-f0-9]{32}',task_id):
+            raise HuaceAndroidControllerUnavailable('宿主机 Huace CLI 执行器返回无效任务编号')
+        record('huace_android_cli','已提交到宿主机 Huace Android CLI',8,{'executor':'huace-android-cli'})
+        deadline=time.monotonic()+3600
+        while time.monotonic()<deadline:
+            state=huace_android_request('status',task_id=task_id)
+            task_status=state.get('status')
+            if task_status=='completed':
+                results=state.get('cases',[])
+                _attach_huace_screenshots(job,task_id,results)
+                return {'cases':results,'summary':state.get('summary',summary(results)),'mode':'live',
+                    'executor':'huace-android-cli','skills_used':skill_names}
+            if task_status in {'failed','cancelled'}:
+                detail=state.get('error') or state.get('message') or 'Huace CLI 执行未完成'
+                return _huace_failed_result(items,redact(detail),skill_names)
+            progress=state.get('progress',0)
+            message=state.get('message') or 'Huace Android CLI 执行中'
+            record('huace_android_cli',message,8+round(max(0,min(progress,95))*.86))
+            time.sleep(1)
+        _cancel_huace_task(huace_android_request,task_id)
+        return _huace_failed_result(items,'Huace CLI 执行超过 60 分钟，任务已停止',skill_names)
+    except Exception as error:
+        from .job_worker import Cancelled
+        if isinstance(error,Cancelled):
+            if task_id:
+                _cancel_huace_task(huace_android_request,task_id)
+            raise
+        detail=str(error) if isinstance(error,(ValueError,HuaceAndroidControllerUnavailable)) else '宿主机 Huace CLI 执行失败，请检查设备、ADB 和控制器状态'
+        return _huace_failed_result(items,redact(detail),skill_names)
+    finally:
+        if task_id:
+            try:
+                huace_android_request('cleanup',task_id=task_id)
+            except Exception:
+                pass
+
+
+def _cancel_huace_task(request,task_id):
+    try:
+        request('cancel',task_id=task_id)
+        for _ in range(40):
+            state=request('status',task_id=task_id)
+            if state.get('status') in {'cancelled','failed','completed'}:
+                return
+            time.sleep(.25)
+    except Exception:
+        pass
+
+
+def _huace_failed_result(items,detail,skill_names):
+    cases=[{'id':item['id'],'name':item['name'],'status':'failed','detail':detail,
+            'steps':[{'index':0,'action':'Huace Android CLI','status':'failed','error':detail,'duration_ms':0}]}
+           for item in items]
+    return {'cases':cases,'summary':summary(cases),'mode':'live','executor':'huace-android-cli',
+            'skills_used':skill_names}
+
+
+def _attach_huace_screenshots(job,task_id,cases):
+    """Copy screenshots from the shared host directory into project artifacts."""
+    import shutil
+    root=(settings.DATA_DIR/'.huace-ui-tests'/task_id).resolve()
+    try:
+        for case in cases:
+            for step in case.get('steps',[]):
+                filename=step.get('screenshot')
+                if not isinstance(filename,str) or Path(filename).name!=filename:
+                    step.pop('screenshot',None)
+                    continue
+                path=(root/filename).resolve()
+                if not path.is_relative_to(root) or not path.is_file():
+                    step.pop('screenshot',None)
+                    continue
+                step['screenshot']=save_artifact(job,path,'screenshot')
+    finally:
+        shutil.rmtree(root,ignore_errors=True)
+
 def mcp_request(resource,method,params=None,*,include_images=False):
     import httpx
     allowed_url(resource.endpoint)
@@ -439,20 +643,47 @@ def mcp_request(resource,method,params=None,*,include_images=False):
     if host.hostname=='host.docker.internal' and host.port==8933:
         headers['Host']='localhost:8933'
     if resource.secret_encrypted:headers['Authorization']='Bearer '+decrypt(resource)
+    session_key=(getattr(resource,'pk',None),resource.endpoint)
+    with _MCP_SESSION_LOCKS_GUARD:
+        session_lock=_MCP_SESSION_LOCKS.setdefault(session_key,threading.RLock())
     def parse(response):
         response.raise_for_status()
         if 'text/event-stream' in response.headers.get('content-type',''):
             values=[line[5:].strip() for line in response.text.splitlines() if line.startswith('data:')]
             return json.loads(values[-1])
         return response.json()
-    with httpx.Client(timeout=25,follow_redirects=False,trust_env=False) as client:
-        initialized=client.post(resource.endpoint,headers=headers,json={'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'TestPilot','version':'2.0.0'}}})
-        data=parse(initialized)
-        if data.get('error'):raise ValueError('MCP 初始化失败')
-        if initialized.headers.get('mcp-session-id'):headers['Mcp-Session-Id']=initialized.headers['mcp-session-id']
-        headers['MCP-Protocol-Version']=data.get('result',{}).get('protocolVersion','2025-03-26')
-        client.post(resource.endpoint,headers=headers,json={'jsonrpc':'2.0','method':'notifications/initialized'})
-        result=parse(client.post(resource.endpoint,headers=headers,json={'jsonrpc':'2.0','id':2,'method':method,'params':params or {}}))
+    with session_lock, httpx.Client(timeout=25,follow_redirects=False,trust_env=False) as client:
+        cached_session=_MCP_SESSION_CACHE.get(session_key)
+        if cached_session:
+            headers['Mcp-Session-Id']=cached_session['id']
+            headers['MCP-Protocol-Version']=cached_session['version']
+        else:
+            initialized=client.post(resource.endpoint,headers=headers,json={'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'TestPilot','version':'2.0.0'}}})
+            data=parse(initialized)
+            if data.get('error'):raise ValueError('MCP 初始化失败')
+            protocol_version=data.get('result',{}).get('protocolVersion','2025-03-26')
+            headers['MCP-Protocol-Version']=protocol_version
+            session_id=initialized.headers.get('mcp-session-id')
+            if session_id:
+                headers['Mcp-Session-Id']=session_id
+                _MCP_SESSION_CACHE[session_key]={'id':session_id,'version':protocol_version}
+            client.post(resource.endpoint,headers=headers,json={'jsonrpc':'2.0','method':'notifications/initialized'})
+        response=client.post(resource.endpoint,headers=headers,json={'jsonrpc':'2.0','id':2,'method':method,'params':params or {}})
+        if response.status_code in (404,410) and cached_session:
+            _MCP_SESSION_CACHE.pop(session_key,None)
+            headers.pop('Mcp-Session-Id',None)
+            initialized=client.post(resource.endpoint,headers=headers,json={'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'TestPilot','version':'2.0.0'}}})
+            data=parse(initialized)
+            if data.get('error'):raise ValueError('MCP 初始化失败')
+            protocol_version=data.get('result',{}).get('protocolVersion','2025-03-26')
+            headers['MCP-Protocol-Version']=protocol_version
+            session_id=initialized.headers.get('mcp-session-id')
+            if session_id:
+                headers['Mcp-Session-Id']=session_id
+                _MCP_SESSION_CACHE[session_key]={'id':session_id,'version':protocol_version}
+            client.post(resource.endpoint,headers=headers,json={'jsonrpc':'2.0','method':'notifications/initialized'})
+            response=client.post(resource.endpoint,headers=headers,json={'jsonrpc':'2.0','id':2,'method':method,'params':params or {}})
+        result=parse(response)
         if result.get('error'):raise ValueError('MCP 服务返回工具错误')
         raw=result.get('result',{})
         safe=redact(raw)

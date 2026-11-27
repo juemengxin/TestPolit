@@ -1,0 +1,2 @@
+mitmproxy==10.4.2; python_version < "3.12"
+mitmproxy==12.3.1; python_version >= "3.12"

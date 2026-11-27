@@ -11,5 +11,9 @@ frontend/dist/
 .DS_Store
 backend/.local-access.txt
 backend/.mobile-mcp-auth
+backend/.mobile-mcp-control-auth
 frontend/*.tsbuildinfo
 .runtime/
+
+backend/.mobile-recordings/
+backend/.huace-ui-tests/

@@ -102,10 +102,16 @@ def run_browser_session(channel, target_url, directory):
     try:
         with sync_playwright() as playwright:
             executable = os.getenv('TESTPILOT_BROWSER_EXECUTABLE', '')
-            browser = playwright.chromium.launch(
-                headless=False, **({'executable_path': executable} if executable else {}),
-                args=['--no-sandbox', '--disable-dev-shm-usage', '--window-size=1440,900'],
-            )
+            launch_options = {
+                'headless': False,
+                'args': ['--no-sandbox', '--disable-dev-shm-usage', '--window-size=1440,900'],
+            }
+            if executable:
+                launch_options['executable_path'] = executable
+            else:
+                # Prefer installed Google Chrome when no explicit binary is configured.
+                launch_options['channel'] = os.getenv('TESTPILOT_BROWSER_CHANNEL') or 'chrome'
+            browser = playwright.chromium.launch(**launch_options)
             context = browser.new_context(viewport={'width': 1360, 'height': 820}, service_workers='block', accept_downloads=False)
             page = context.new_page()
 
@@ -135,7 +141,7 @@ def run_browser_session(channel, target_url, directory):
             context.on('page', reject_popup)
             context.tracing.start(screenshots=True, snapshots=True, sources=False)
             page.goto(target_url, wait_until='domcontentloaded', timeout=30000)
-            channel.send({'status': 'ready'})
+            channel.send({'status': 'ready', 'browser': 'chrome'})
             deadline = time.monotonic() + MAX_DURATION_SECONDS
             while time.monotonic() < deadline and not page.is_closed():
                 # This call dispatches routing and binding callbacks while the user operates via VNC.
@@ -148,6 +154,38 @@ def run_browser_session(channel, target_url, directory):
                                   'warnings': recorder.warnings, 'error': recorder.error})
                 elif command == 'cancel':
                     break
+                elif isinstance(command, dict) and command.get('type') == 'ai_action':
+                    from .web_ai_recording import execute_ai_action
+                    try:
+                        result = execute_ai_action(page, command)
+                        page.wait_for_timeout(200)
+                        channel.send({'status': 'ai_complete', 'result': result})
+                    except ValueError as exc:
+                        channel.send({'status': 'error', 'error': str(exc)})
+                    except Exception as exc:
+                        channel.send({'status': 'error', 'error': f'AI 辅助操作失败：{type(exc).__name__}；请检查模型配置或补充元素描述'})
+                elif isinstance(command, dict) and command.get('type') == 'snapshot':
+                    snapshots_directory = Path(directory) / 'snapshots'
+                    snapshots_directory.mkdir(parents=True, exist_ok=True)
+                    snapshot_index = len(list(snapshots_directory.glob('dom_*.json'))) + 1
+                    screenshot_name = f'screenshot_{snapshot_index:04d}.png'
+                    dom_name = f'dom_{snapshot_index:04d}.json'
+                    screenshot_path = snapshots_directory / screenshot_name
+                    dom_path = snapshots_directory / dom_name
+                    try:
+                        # ARIA snapshots preserve useful page structure without collecting input values.
+                        content = page.locator('body').aria_snapshot()[:100000]
+                        page.screenshot(path=str(screenshot_path), full_page=True, animations='disabled')
+                        # The page text is returned over the private pipe and sanitized by the API
+                        # before persistence; keep only an index marker in temporary storage.
+                        dom_path.write_text(json.dumps({'snapshot_index': snapshot_index}), encoding='utf-8')
+                        channel.send({'status': 'snapshot', 'snapshot_index': snapshot_index,
+                                      'screenshot': screenshot_name, 'dom': dom_name,
+                                      'title': page.title(), 'url': page.url, 'content': content})
+                    except Exception:
+                        for path in (screenshot_path, dom_path):
+                            path.unlink(missing_ok=True)
+                        channel.send({'status': 'error', 'error': '页面快照采集失败，请确认页面已加载并重试'})
                 elif command == 'stop':
                     page.wait_for_timeout(200)
                     context.tracing.stop(path=str(Path(directory) / 'trace.zip'))
@@ -162,7 +200,7 @@ def run_browser_session(channel, target_url, directory):
         pass
     except Exception as exc:
         try:
-            channel.send({'status': 'error', 'error': f'录制浏览器异常：{type(exc).__name__}'})
+            channel.send({'status': 'error', 'error': f'Chrome 录制启动或运行失败：{type(exc).__name__}；请检查平台 Google Chrome 安装及执行权限'})
         except (BrokenPipeError, EOFError, OSError):
             pass
     finally:

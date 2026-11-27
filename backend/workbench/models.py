@@ -91,7 +91,7 @@ class Attachment(models.Model):
         ordering = ['-created_at']
 
 class Entity(models.Model):
-    KINDS = [(x,x) for x in ['requirement','knowledge','knowledge_document','prompt','case_template','strategy','module','api','environment','database','function','tag','ui_case','ui_flow','machine','ui_environment','page','ui_data','data_preparation','skill_source','conversation']]
+    KINDS = [(x,x) for x in ['requirement','knowledge','knowledge_document','prompt','case_template','strategy','module','test_case_module','api','environment','database','function','tag','ui_case','ui_flow','machine','ui_environment','page','ui_data','data_preparation','skill_source','conversation']]
     project = models.ForeignKey(Project,on_delete=models.CASCADE,related_name='entities')
     kind = models.CharField(max_length=30,choices=KINDS)
     name = models.CharField(max_length=150)
@@ -158,6 +158,7 @@ class Artifact(models.Model):
     project=models.ForeignKey(Project,on_delete=models.CASCADE)
     entity=models.ForeignKey(Entity,null=True,blank=True,on_delete=models.CASCADE,related_name='files')
     job=models.ForeignKey(Job,null=True,blank=True,on_delete=models.CASCADE,related_name='files')
+    capture_session=models.ForeignKey('ApiCaptureSession',null=True,blank=True,on_delete=models.CASCADE,related_name='artifacts')
     file=models.FileField(upload_to=upload_path)
     name=models.CharField(max_length=255)
     category=models.CharField(max_length=30,default='document')
@@ -176,6 +177,8 @@ class AppRecording(models.Model):
     device_lock = models.CharField(max_length=64, unique=True, null=True)
     status = models.CharField(max_length=20, default='ready')
     steps = models.JSONField(default=list)
+    test_points = models.JSONField(default=list, blank=True)
+    snapshots = models.JSONField(default=list, blank=True)
     error = models.CharField(max_length=300, blank=True)
     pending_encrypted = models.TextField(blank=True)
     screenshot = models.FileField(upload_to=upload_path, blank=True)
@@ -186,6 +189,28 @@ class AppRecording(models.Model):
     case = models.ForeignKey(Entity, null=True, on_delete=models.SET_NULL)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class ApiCaptureSession(models.Model):
+    """Owner-scoped HTTP proxy capture; raw traffic is persisted as an Artifact on stop."""
+    STATUS_CHOICES = [('starting', 'starting'), ('recording', 'recording'), ('saved', 'saved'),
+                      ('cancelled', 'cancelled'), ('error', 'error')]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='api_capture_sessions')
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='starting')
+    allowed_hosts = models.JSONField(default=list)
+    resource_filter = models.CharField(max_length=20, default='api-only')
+    port = models.PositiveIntegerField(default=18080)
+    process_id = models.PositiveIntegerField(null=True, blank=True)
+    capture_count = models.PositiveIntegerField(default=0)
+    error = models.CharField(max_length=300, blank=True)
+    entity = models.ForeignKey(Entity, null=True, blank=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        ordering = ['-created_at']
 
 class Organization(models.Model):
     name=models.CharField(max_length=100,unique=True)
@@ -219,3 +244,20 @@ class Preference(models.Model):
 class SystemConfig(models.Model):
     key=models.CharField(max_length=50,unique=True)
     value=models.JSONField(default=dict)
+
+
+class AppVideoCapture(models.Model):
+    project = models.ForeignKey(Project, on_delete=models.CASCADE)
+    resource = models.ForeignKey(Resource, on_delete=models.PROTECT)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    device_id = models.CharField(max_length=100)
+    package_name = models.CharField(max_length=200)
+    recording_key = models.CharField(max_length=32, unique=True)
+    device_lock = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    status = models.CharField(max_length=20, default='starting')
+    error = models.CharField(max_length=300, blank=True)
+    recording = models.ForeignKey(AppRecording, null=True, blank=True, on_delete=models.SET_NULL)
+    artifact = models.ForeignKey(Artifact, null=True, blank=True, on_delete=models.SET_NULL)
+    job = models.ForeignKey(Job, null=True, blank=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)

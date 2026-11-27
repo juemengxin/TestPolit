@@ -42,6 +42,7 @@ import {
   Tickets,
   Upload,
   VideoPlay,
+  VideoCamera,
   WarningFilled,
 } from '@element-plus/icons-vue'
 
@@ -52,7 +53,7 @@ const iconComponents: Record<string, Component> = {
   DocumentChecked, Download, Files, Folder, FolderAdd, FolderOpened,
   Grid, InfoFilled, Link, Lock, MagicStick, Monitor, OfficeBuilding,
   Operation, Paperclip, Plus, PriceTag, Refresh, Right, Search, SetUp,
-  Setting, Shop, SuccessFilled, Tickets, Upload, VideoPlay, WarningFilled,
+  Setting, Shop, SuccessFilled, Tickets, Upload, VideoPlay, VideoCamera, WarningFilled,
 }
 const component=computed(()=>iconComponents[props.name]||Grid)
 </script>

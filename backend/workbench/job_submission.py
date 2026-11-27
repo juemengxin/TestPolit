@@ -23,6 +23,7 @@ ALLOWED_PAYLOAD_FIELDS = {
     'related_entity_ids',
     'repeat_count', 'stall_threshold_ms',
     'failure_analysis_model_id',
+    'ui_executor',
     'state', 'questions',
 }
 
@@ -222,10 +223,27 @@ def _validate_automation_job(project, payload: dict, kind: str, mode: str) -> No
         selected_configs = list(
             Entity.objects.filter(project=project, pk__in=entity_ids).values_list('config', flat=True)
         )
+        ui_executor=payload.get('ui_executor')
+        if ui_executor is not None and ui_executor not in {'mobile-mcp','huace-android-cli'}:
+            raise ValidationError('不支持的 App UI 执行器')
+        if ui_executor=='huace-android-cli':
+            if mode!='live':
+                raise ValidationError('Huace Android CLI 仅支持真实设备执行')
+            if len(entity_ids)>30:
+                raise ValidationError('Huace Android CLI 单次最多执行 30 条 App 用例')
+            if any(config.get('platform')!='app' or config.get('executor')!='mobile-mcp' for config in selected_configs):
+                raise ValidationError('Huace Android CLI 仅支持 App UI 用例')
+            model=Resource.objects.filter(project=project,pk=payload.get('model_id'),kind='model',enabled=True,mode='live').first()
+            if not model:
+                raise ValidationError('请选择平台模型管理中已启用并验证通过的模型')
+            if not model.secret_encrypted:
+                raise ValidationError('所选视觉模型未配置 API Key；请先在平台模型管理中配置密钥')
+        if any('{{secret:' in json.dumps(config,ensure_ascii=False) for config in selected_configs) and ui_executor=='huace-android-cli':
+            raise ValidationError('Huace CLI 不支持把服务端密钥引用放入命令行输入步骤；请使用 Mobile MCP 执行器')
         if len({config.get('executor') == 'mobile-mcp' for config in selected_configs}) > 1:
             raise ValidationError('移动端与浏览器 UI 用例需分开执行')
         for config in selected_configs:
-            if config.get('executor') == 'mobile-mcp' and not Resource.objects.filter(
+            if ui_executor!='huace-android-cli' and config.get('executor') == 'mobile-mcp' and not Resource.objects.filter(
                 project=project,
                 pk=config.get('mcp_resource_id'),
                 kind='mcp',
@@ -259,7 +277,7 @@ def _resolve_skills(project, payload: dict, kind: str) -> None:
         elif kind == 'api':
             names = ['api-test-assertion']
         elif kind == 'ui':
-            names = ['web-app-test-execution']
+            names = ['huace-android-cli'] if payload.get('ui_executor') == 'huace-android-cli' else ['web-app-test-execution']
         else:
             names = []
         payload['skill_ids'] = list(

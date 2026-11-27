@@ -183,6 +183,61 @@ class PlatformTests(TestCase):
         self.assertEqual(retry.status,'queued')
         self.assertEqual(retry.payload['snapshots'][0]['config'],case_record.config)
 
+    def test_mobile_ui_failure_analysis_repairs_case_and_queues_live_retry(self):
+        mcp=Resource.objects.create(project=self.project,kind='mcp',name='Mobile MCP',
+                                    endpoint='http://localhost:8933/mcp',enabled=True,mode='live')
+        original={'platform':'app','executor':'mobile-mcp','package_name':'com.example.app',
+                  'device_id':'device123','mcp_resource_id':mcp.pk,'steps':[{'action':'launch_app'}]}
+        repaired={**original,'steps':[{'action':'launch_app'},{'action':'wait_seconds','value':1}]}
+        case=self.entity('ui_case',name='App 登录入口',config=original)
+        source=Job.objects.create(project=self.project,kind='ui',name='App 执行',mode='live',status='completed',created_by=self.owner,
+            payload={'entity_ids':[case['id']],'snapshots':[{'id':case['id'],'kind':'ui_case','name':'App 登录入口',
+                'content':'','config':original,'version':1}]},
+            result={'cases':[{'id':case['id'],'status':'failed'}]})
+        analysis=Job.objects.create(project=self.project,kind='analyze',name='App 失败分析',mode='live',status='completed',created_by=self.owner,
+            payload={'source_job':source.pk,'failure_case_id':case['id'],'target_kind':'ui_case'},
+            result={'output':{'classification':'test_case_issue','repair_config':repaired}})
+
+        response=self.client.post(f'/api/jobs/{analysis.pk}/repair_retry/',{},format='json')
+
+        self.assertEqual(response.status_code,202,response.data)
+        case_record=Entity.objects.get(pk=case['id'])
+        self.assertEqual(case_record.config,repaired)
+        self.assertEqual(case_record.version,2)
+        retry=Job.objects.get(pk=response.data['job']['id'])
+        self.assertEqual(retry.kind,'ui')
+        self.assertEqual(retry.status,'queued')
+        self.assertEqual(retry.payload['snapshots'][0]['config'],repaired)
+
+    def test_failure_analysis_keeps_diagnosis_when_repair_config_is_invalid(self):
+        from .intelligence import run_ai
+        mcp=Resource.objects.create(project=self.project,kind='mcp',name='Mobile MCP',
+                                    endpoint='http://localhost:8933/mcp',enabled=True,mode='live')
+        case_config={'platform':'app','executor':'mobile-mcp','package_name':'com.example.app',
+                     'device_id':'device123','mcp_resource_id':mcp.pk,'steps':[{'action':'launch_app'}]}
+        case=self.entity('ui_case',name='App 空密码校验',config=case_config)
+        source=Job.objects.create(project=self.project,kind='ui',name='App 执行',mode='live',status='completed',created_by=self.owner,
+            payload={'snapshots':[{'id':case['id'],'kind':'ui_case','name':'App 空密码校验','content':'',
+                'config':case_config,'version':1}]},
+            result={'cases':[{'id':case['id'],'name':'App 空密码校验','status':'failed','steps':[
+                {'index':0,'action':'tap_text','status':'failed','error':'目标文本未出现'}]}]})
+        model=Resource.objects.create(project=self.project,kind='model',name='分析模型',
+                                      endpoint='https://model.example.test/v1',mode='live')
+        analysis=Job.objects.create(project=self.project,kind='analyze',name='App 失败分析',mode='live',status='running',created_by=self.owner,
+            payload={'model_id':model.pk,'source_job':source.pk,'failure_case_id':case['id'],
+                     'target_kind':'ui_case','skill_ids':[]})
+        model_output={'classification':'test_case_issue','summary':'测试步骤定位错误','evidence':['目标文本未出现'],
+                      'repair_reason':'建议修正步骤','repair_config':{**case_config,
+                          'steps':[{'action':'launch_app'},{'action':'input_text','value':'不支持的操作'}]}}
+
+        with patch('workbench.model_client.complete_json',return_value=(model_output,
+                {'input_tokens':10,'output_tokens':10,'total_tokens':20,'calls':1})):
+            result=run_ai(analysis,lambda *args,**kwargs:None)
+
+        self.assertEqual(result['output']['classification'],'test_case_issue')
+        self.assertIsNone(result['output']['repair_config'])
+        self.assertIn('未通过平台校验',result['output']['repair_reason'])
+
     def test_api_ai_optimization_applies_related_configs_and_preserves_secrets(self):
         environment=self.entity('environment',name='测试环境',config={
             'base_url':'https://api.example.test','headers':{'X-Token':'{{secret:API_TOKEN}}'},
@@ -337,14 +392,42 @@ class PlatformTests(TestCase):
         self.assertEqual(job.status,'completed',job.result)
         self.assertEqual(job.result['cases'][0]['status'],'passed')
         self.assertEqual([step['status'] for step in job.result['cases'][0]['steps']],['passed']*9)
-        self.assertEqual([call[0] for call in calls if call[0]!='mobile_take_screenshot'],[
+        self.assertEqual(calls[:2],[('mobile_press_button',{'device':'device123','button':'BACK'}),
+                                    ('mobile_terminate_app',{'device':'device123','packageName':'com.example.app'})])
+        case_calls=calls[2:]
+        self.assertEqual([call[0] for call in case_calls if call[0]!='mobile_take_screenshot'],[
             'mobile_launch_app','mobile_click_on_screen_at_coordinates','mobile_list_elements_on_screen','mobile_click_on_screen_at_coordinates',
             'mobile_list_elements_on_screen','mobile_click_on_screen_at_coordinates','mobile_type_keys','mobile_press_button','mobile_swipe_on_screen'])
-        interactions=[call for call in calls if call[0]!='mobile_take_screenshot']
+        interactions=[call for call in case_calls if call[0]!='mobile_take_screenshot']
         self.assertEqual(interactions[1][1],{'device':'device123','x':100,'y':200})
         self.assertEqual(interactions[3][1],{'device':'device123','ref':'@e3'})
         self.assertEqual(interactions[5][1],{'device':'device123','ref':'@e3'})
         self.assertEqual(interactions[6][1]['text'],'hello')
+
+    def test_mobile_ui_batch_records_invalid_case_and_continues(self):
+        import base64
+        mcp=Resource.objects.create(project=self.project,kind='mcp',name='Mobile MCP',endpoint='http://localhost:8933/mcp',enabled=True,mode='live')
+        shared=self.entity('ui_data',name='空值测试数据',config={'variables':{'empty_input':''}})
+        base={'executor':'mobile-mcp','package_name':'com.example.app','device_id':'device123',
+              'mcp_resource_id':mcp.pk}
+        invalid=self.entity('ui_case',name='空输入用例',config={**base,'data_ids':[shared['id']],
+            'steps':[{'action':'launch_app'},{'action':'type_text','value':'{{empty_input}}'}]})
+        valid=self.entity('ui_case',name='有效用例',config={**base,'steps':[{'action':'launch_app'}]})
+
+        def fake_mcp(_resource,_method,params,**kwargs):
+            if params['name']=='mobile_take_screenshot':
+                return {'content':[{'type':'image','mimeType':'image/png',
+                                    'data':base64.b64encode(b'\x89PNG\r\n\x1a\nfixture').decode()}]}
+            return {'content':[{'type':'text','text':'ok'}]}
+
+        with patch('workbench.executors.mcp_request',side_effect=fake_mcp):
+            job=self.execute(self.job('ui',{'entity_ids':[invalid['id'],valid['id']]},mode='live'))
+
+        self.assertEqual(job.status,'completed',job.result)
+        self.assertEqual([case['status'] for case in job.result['cases']],['failed','passed'])
+        self.assertIn('输入步骤需填写',job.result['cases'][0]['steps'][0]['error'])
+        self.assertEqual(job.result['summary'],{'total':2,'passed':1,'failed':1,'skipped':0})
+
     def test_mobile_ui_rejects_unknown_or_incomplete_actions(self):
         base={'executor':'mobile-mcp','package_name':'com.example.app','device_id':'device123','mcp_resource_id':1}
         for step in [{'action':'invented_action'},{'action':'tap'},{'action':'swipe','value':'diagonal'}]:
@@ -373,13 +456,83 @@ class PlatformTests(TestCase):
         click=next(arguments for name,arguments in calls if name=='mobile_click_on_screen_at_coordinates')
         self.assertEqual(click,{'device':'device123','ref':'@e7'})
         self.assertFalse({'x','y'} & set(click))
+
+    def test_compiled_app_inputs_focus_phone_and_password_fields_before_typing(self):
+        from .ui_steps import compile_app_design_steps
+        import base64
+        mcp=Resource.objects.create(project=self.project,kind='mcp',name='Mobile input fields',
+                                    endpoint='http://localhost:8933/mcp',enabled=True,mode='live')
+        steps,unmapped=compile_app_design_steps([{
+            'action':'输入 "手机号"输入框 {{valid_phone_number}}；输入 "密码"密码框 {{valid_password}}',
+            'expected':''}])
+        self.assertEqual(unmapped,[])
+        case=self.entity('ui_case',name='输入手机号和密码',config={
+            'executor':'mobile-mcp','package_name':'com.example.app','device_id':'device123',
+            'mcp_resource_id':mcp.pk,'steps':steps})
+        calls=[]
+        screen=('@e1 EditText id="com.jinmu.pulseoasis:id/et_act_sign_in_phone"\n'
+                '@e2 EditText id="com.jinmu.pulseoasis:id/et_act_sign_in_password"\n'
+                '@e3 TextView text="忘记密码" id="com.jinmu.pulseoasis:id/tv_act_sign_in_forget_password"')
+        def fake_mcp(_resource,_method,params,**kwargs):
+            name=params['name'];arguments=params['arguments'];calls.append((name,arguments))
+            if name=='mobile_list_elements_on_screen':
+                return {'content':[{'type':'text','text':screen}]}
+            if name=='mobile_take_screenshot':
+                return {'content':[{'type':'image','mimeType':'image/png',
+                                    'data':base64.b64encode(b'\x89PNG\r\n\x1a\nfixture').decode()}]}
+            return {'content':[{'type':'text','text':'ok'}]}
+        with patch('workbench.executors.mcp_request',side_effect=fake_mcp):
+            job=self.execute(self.job('ui',{'entity_ids':[case['id']],
+                'preparation_data':{'valid_phone_number':'test-number','valid_password':'test-pass'}},mode='live'))
+        self.assertEqual(job.status,'completed',job.result)
+        self.assertEqual(job.result['cases'][0]['status'],'passed')
+        interactions=[(name,args) for name,args in calls
+                      if name in ('mobile_click_on_screen_at_coordinates','mobile_type_keys')]
+        self.assertEqual([arguments.get('ref') for name,arguments in interactions
+                          if name=='mobile_click_on_screen_at_coordinates'],['@e1','@e2'])
+        self.assertEqual([name for name,_ in interactions],[
+            'mobile_click_on_screen_at_coordinates','mobile_type_keys',
+            'mobile_click_on_screen_at_coordinates','mobile_type_keys'])
+        self.assertEqual(interactions[1][1]['text'],'test-number')
+        self.assertEqual(interactions[3][1]['text'],'test-pass')
     def test_mobile_ui_compiler_preserves_unverified_status_and_creates_interactions(self):
         from .ui_steps import compile_app_design_steps
         steps,unmapped=compile_app_design_steps([{'action':'1. 点击“手机号登录/注册”\n2. 输入手机号“{{ valid_phone_number }}”\n3. 点击获取验证码','expected':'检查是否显示“验证码已发送”'}])
-        self.assertEqual([step['action'] for step in steps],['launch_app','tap_text','type_text','tap_text','assert_text'])
-        self.assertEqual(steps[2]['value'],'{{valid_phone_number}}')
+        self.assertEqual([step['action'] for step in steps],['launch_app','tap_text','tap_field','type_text','tap_text','assert_text'])
+        self.assertEqual(steps[2]['locator'],{'text':'手机号'})
+        self.assertEqual(steps[3]['value'],'{{valid_phone_number}}')
         self.assertEqual(steps[-1]['value'],'验证码已发送')
         self.assertEqual(unmapped,[])
+        login_steps,unmapped=compile_app_design_steps([{'action':'输入 "手机号"输入框 {{手机号}}\n输入 "密码"密码框 {{正确密码}}','expected':''}])
+        self.assertEqual([step['action'] for step in login_steps],['launch_app','tap_field','type_text','tap_field','type_text'])
+        self.assertEqual([step.get('locator') for step in login_steps if step['action']=='tap_field'],
+                         [{'text':'手机号'},{'resource_id':'password'}])
+        self.assertEqual([step.get('value') for step in login_steps if step['action']=='type_text'],
+                         ['{{手机号}}','{{正确密码}}'])
+        self.assertEqual(unmapped,[])
+        inferred_steps,unmapped=compile_app_design_steps([{'action':'输入 "手机号"输入框','expected':''}])
+        self.assertEqual([step['value'] for step in inferred_steps if step['action']=='type_text'],['{{手机号}}'])
+
+    def test_default_wait_steps_preserve_explicit_waits(self):
+        from .ui_steps import add_default_wait_steps
+        steps=add_default_wait_steps([
+            {'action':'launch_app'},
+            {'action':'tap_text','value':'登录'},
+            {'action':'wait_seconds','value':5},
+            {'action':'assert_text','value':'首页'},
+        ])
+        self.assertEqual(steps,[
+            {'action':'launch_app'},
+            {'action':'wait_seconds','value':2},
+            {'action':'tap_text','value':'登录'},
+            {'action':'wait_seconds','value':5},
+            {'action':'assert_text','value':'首页'},
+        ])
+        full_steps=[{'action':'tap_text','value':str(index)} for index in range(100)]
+        bounded=add_default_wait_steps(full_steps)
+        self.assertEqual(len(bounded),100)
+        self.assertEqual(bounded,full_steps)
+
     def test_app_video_design_compiler_requires_fields_and_preserves_safe_actions(self):
         from .ui_steps import compile_app_video_design_steps
         steps,unmapped=compile_app_video_design_steps([
@@ -425,8 +578,13 @@ class PlatformTests(TestCase):
         self.assertEqual(converted.status_code,200,converted.data)
         one.refresh_from_db();self.assertEqual(one.config['automation_status'],'ready')
         self.assertEqual(one.config['verification_status'],'unverified')
-        self.assertEqual(one.config['steps'][1],{'action':'tap_text','value':'手机号登录/注册'})
-        self.assertEqual(one.config['steps'][2],{'action':'type_text','value':'{{valid_phone_number}}'})
+        self.assertEqual(one.config['steps'][1],{'action':'wait_seconds','value':2})
+        self.assertEqual(one.config['steps'][2],{'action':'tap_text','value':'手机号登录/注册'})
+        self.assertEqual(one.config['steps'][3],{'action':'wait_seconds','value':2})
+        self.assertEqual(one.config['steps'][4],{'action':'tap_field','locator':{'text':'手机号'}})
+        self.assertEqual(one.config['steps'][5],{'action':'wait_seconds','value':2})
+        self.assertEqual(one.config['steps'][6],{'action':'type_text','value':'{{valid_phone_number}}'})
+        self.assertEqual(one.config['steps'][7],{'action':'wait_seconds','value':2})
     def test_web_profile_applies_only_selected_cases_and_compiles(self):
         first=self.entity('ui_case',name='Web 登录草稿',config={'platform':'web','automation_status':'needs_mapping','base_url':'',
             'design_steps':[{'action':'1. 进入{{ 程序入口 }}\n2. 在“手机号输入框”输入“{{ valid_phone }}”\n3. 点击“登录”按钮','expected':'显示“手机号登录”'}],'steps':[]})
@@ -442,7 +600,9 @@ class PlatformTests(TestCase):
         self.assertEqual(converted.status_code,200,converted.data)
         one.refresh_from_db();self.assertEqual(one.config['automation_status'],'ready')
         self.assertEqual(one.config['verification_status'],'unverified')
-        self.assertEqual(one.config['steps'][1],{'action':'fill','selector':'input[placeholder*="手机号"]:visible','value':'{{valid_phone}}'})
+        self.assertEqual(one.config['steps'][1],{'action':'wait_seconds','value':2})
+        self.assertEqual(one.config['steps'][2],{'action':'fill','selector':'input[placeholder*="手机号"]:visible','value':'{{valid_phone}}'})
+        self.assertEqual(one.config['steps'][3],{'action':'wait_seconds','value':2})
     def test_ui_flow_runs_ordered_web_cases_as_background_job(self):
         first=self.entity('ui_case',name='登录页',config={'platform':'web','base_url':'https://example.test/login','steps':[{'action':'goto','value':''}]})
         second=self.entity('ui_case',name='忘记密码',config={'platform':'web','base_url':'https://example.test/login','steps':[{'action':'click','selector':'text=忘记密码'}]})
@@ -516,6 +676,164 @@ class PlatformTests(TestCase):
         self.assertEqual(generated.config['platform'],'app')
         self.assertEqual(generated.config['automation_status'],'needs_mapping')
         self.assertEqual(generated.config['design_steps'][0]['expected'],'显示登录入口')
+
+    def test_ui_case_search_matches_case_name_or_snapshot_test_point(self):
+        point_case=self.entity('ui_case',name='微信登录流程',config={'platform':'web','automation_status':'needs_mapping',
+            'design_steps':[{'action':'点击登录','expected':'进入首页'}],'steps':[],
+            'test_points':[{'name':'验证码登录入口','expected':'显示验证码输入框'}]})
+        self.entity('ui_case',name='密码登录流程',config={'platform':'web','automation_status':'needs_mapping',
+            'design_steps':[{'action':'点击登录','expected':'进入首页'}],'steps':[],
+            'test_points':[{'name':'忘记密码入口','expected':'打开密码找回页'}]})
+        params={'project':self.project.pk,'kind':'ui_case','platform':'web','search_scope':'test_points'}
+        point_results=self.client.get('/api/entities/',{**params,'search':'验证码'})
+        name_results=self.client.get('/api/entities/',{**params,'search':'密码登录'})
+        self.assertEqual([row['id'] for row in point_results.data['results']],[point_case['id']])
+        self.assertEqual([row['name'] for row in name_results.data['results']],['密码登录流程'])
+
+    def test_snapshot_modules_are_filtered_by_platform_and_points_can_be_reviewed(self):
+        point={'recording_id':'app-session','snapshot_index':1,'point_index':0,'platform':'app',
+               'function':'登录','name':'登录按钮','operation':'点击','data':'无','expected':'进入首页',
+               'covered_elements':['登录按钮'],'review_status':'pending'}
+        app=self.entity('test_case_module',name='登录',config={'platform':'app','snapshot_points':[point]})
+        web=self.entity('test_case_module',name='登录',config={'platform':'web','snapshot_points':[
+            {**point,'recording_id':'web-session','platform':'web','name':'Web 登录按钮'}]})
+        app_rows=self.client.get(f'/api/entities/?project={self.project.pk}&kind=test_case_module&platform=app')
+        web_rows=self.client.get(f'/api/entities/?project={self.project.pk}&kind=test_case_module&platform=web')
+        self.assertEqual([row['id'] for row in app_rows.data['results']],[app['id']])
+        self.assertEqual([row['id'] for row in web_rows.data['results']],[web['id']])
+
+        reviewed=self.client.post(f'/api/entities/{app["id"]}/review_snapshot_point/',{'index':0},format='json')
+        self.assertEqual(reviewed.status_code,200,reviewed.data)
+        self.assertEqual(reviewed.data['config']['snapshot_points'][0]['review_status'],'approved')
+        self.client.force_authenticate(self.viewer)
+        self.assertEqual(self.client.post(f'/api/entities/{app["id"]}/review_snapshot_point/',
+                                          {'index':0},format='json').status_code,403)
+
+    def test_deleting_snapshot_point_cascades_to_its_generated_cases(self):
+        from .snapshot_points import snapshot_point_key
+        first={'recording_id':'app-session','snapshot_index':1,'point_index':0,'platform':'app',
+               'function':'登录','name':'微信登录','expected':'进入首页','review_status':'approved'}
+        second={'recording_id':'app-session','snapshot_index':1,'point_index':1,'platform':'app',
+                'function':'登录','name':'手机号登录','expected':'显示手机号输入框','review_status':'approved'}
+        module=self.entity('test_case_module',name='登录',content='模块说明',
+                           config={'platform':'app','snapshot_points':[first,second]})
+        first_case=Entity.objects.create(project=self.project,kind='ui_case',name='微信登录用例',created_by=self.owner,
+            config={'platform':'app','recording_source':'snapshot-test-points','snapshot_module_id':module['id'],
+                    'snapshot_module_name':'登录','snapshot_index':1,'recording_id':'app-session',
+                    'snapshot_point_key':snapshot_point_key(first),
+                    'test_points':[{'name':'微信登录','expected':'进入首页'}]})
+        legacy_case=Entity.objects.create(project=self.project,kind='ui_case',name='微信登录旧用例',created_by=self.owner,
+            config={'platform':'app','recording_source':'snapshot-test-points','snapshot_module_id':module['id'],
+                    'snapshot_module_name':'登录','snapshot_index':1,'recording_id':'app-session',
+                    'test_points':[{'name':'微信登录','expected':'旧版本预期：进入首页'}]})
+        second_case=Entity.objects.create(project=self.project,kind='ui_case',name='手机号登录用例',created_by=self.owner,
+            config={'platform':'app','recording_source':'snapshot-test-points','snapshot_module_id':module['id'],
+                    'snapshot_module_name':'登录','snapshot_index':1,'recording_id':'app-session',
+                    'snapshot_point_key':snapshot_point_key(second),
+                    'test_points':[{'name':'手机号登录','expected':'显示手机号输入框'}]})
+        unrelated_case=Entity.objects.create(project=self.project,kind='ui_case',name='手动创建的微信登录用例',created_by=self.owner,
+            config={'platform':'app','recording_source':'manual','snapshot_module_id':module['id'],
+                    'snapshot_module_name':'登录','snapshot_index':1,'recording_id':'app-session',
+                    'test_points':[{'name':'微信登录','expected':'进入首页'}]})
+        flow=Entity.objects.create(project=self.project,kind='ui_flow',name='登录流程',created_by=self.owner,
+            config={'platform':'app','case_ids':[first_case.pk,legacy_case.pk,second_case.pk]})
+
+        response=self.client.post(f'/api/entities/{module["id"]}/delete_snapshot_point/',
+                                  {'index':0},format='json')
+
+        self.assertEqual(response.status_code,200,response.data)
+        self.assertEqual(response.data['deleted_case_count'],2)
+        self.assertEqual(response.data['module']['config']['snapshot_points'],[second])
+        self.assertNotIn('微信登录',response.data['module']['content'])
+        self.assertFalse(Entity.objects.filter(pk__in=[first_case.pk,legacy_case.pk]).exists())
+        self.assertTrue(Entity.objects.filter(pk=second_case.pk).exists())
+        self.assertTrue(Entity.objects.filter(pk=unrelated_case.pk).exists())
+        flow.refresh_from_db()
+        self.assertEqual(flow.config['case_ids'],[second_case.pk])
+
+    def test_deleting_duplicate_named_snapshot_point_uses_expected_result_to_preserve_sibling_case(self):
+        first={'recording_id':'app-session','snapshot_index':1,'point_index':0,'platform':'app',
+               'function':'登录','name':'登录按钮','expected':'进入首页','review_status':'approved'}
+        second={**first,'point_index':1,'expected':'显示登录表单'}
+        module=self.entity('test_case_module',name='登录',config={'platform':'app','snapshot_points':[first,second]})
+        first_case=Entity.objects.create(project=self.project,kind='ui_case',name='登录首页用例',created_by=self.owner,
+            config={'platform':'app','recording_source':'snapshot-test-points','snapshot_module_id':module['id'],
+                    'snapshot_index':1,'recording_id':'app-session',
+                    'test_points':[{'name':'登录按钮','expected':'进入首页'}]})
+        second_case=Entity.objects.create(project=self.project,kind='ui_case',name='登录表单用例',created_by=self.owner,
+            config={'platform':'app','recording_source':'snapshot-test-points','snapshot_module_id':module['id'],
+                    'snapshot_index':1,'recording_id':'app-session',
+                    'test_points':[{'name':'登录按钮','expected':'显示登录表单'}]})
+
+        response=self.client.post(f'/api/entities/{module["id"]}/delete_snapshot_point/',
+                                  {'index':0},format='json')
+
+        self.assertEqual(response.status_code,200,response.data)
+        self.assertEqual(response.data['deleted_case_count'],1)
+        self.assertFalse(Entity.objects.filter(pk=first_case.pk).exists())
+        self.assertTrue(Entity.objects.filter(pk=second_case.pk).exists())
+
+    @patch('workbench.snapshot_cases.save_snapshot_cases')
+    @patch('workbench.snapshot_cases.draft_snapshot_cases')
+    def test_snapshot_case_generation_uses_approved_points_and_matching_platform(self, draft, save):
+        point={'recording_id':'app-session','snapshot_index':2,'point_index':3,'platform':'app',
+               'function':'登录','name':'登录按钮','operation':'点击','data':'无','expected':'进入首页',
+               'covered_elements':['登录按钮'],'review_status':'pending'}
+        points=[{**point,'point_index':index,'name':f'登录功能点 {index + 1}'} for index in range(31)]
+        module=self.entity('test_case_module',name='登录',config={'platform':'app','snapshot_points':points})
+        pending=self.client.post(f'/api/entities/{module["id"]}/generate_snapshot_cases/',{
+            'platform':'app','point_indices':[0],'model_id':1,'skill_source_id':1,'count':1},format='json')
+        self.assertEqual(pending.status_code,400)
+        module_row=Entity.objects.get(pk=module['id'])
+        for saved_point in module_row.config['snapshot_points']:
+            saved_point['review_status']='approved'
+        module_row.save(update_fields=['config'])
+        source=Entity.objects.create(project=self.project,kind='skill_source',name='App 用例技能',created_by=self.owner,
+                                     config={'manifest':{'name':'huace-app-case-generator','instructions':'App 用例规范'}})
+        def generate_batch(_project,points,_snapshots,_index,_model_id,_skill_id,count,_platform,_case_skill_resource_id):
+            return ({'module':'登录','func':'页面快照功能点','snapshot_index':1,
+                     'point_count':len(points)},points,source,
+                    [{'point_index':index,'case_id':f'test-case-{index}'} for index in range(len(points))])
+        draft.side_effect=generate_batch
+        save.return_value={'case_ids':[901],'count':31,'artifact_url':'/api/artifacts/1/download/'}
+        response=self.client.post(f'/api/entities/{module["id"]}/generate_snapshot_cases/',{
+            'platform':'app','point_indices':list(range(31)),'model_id':5,'skill_source_id':source.pk},format='json')
+        self.assertEqual(response.status_code,201,response.data)
+        self.assertEqual(response.data['count'],31)
+        self.assertEqual(draft.call_count,4)
+        self.assertEqual([call.args[6] for call in draft.call_args_list],[None,None,None,None])
+        self.assertEqual([len(call.args[1]) for call in draft.call_args_list],[10,10,10,1])
+        self.assertEqual(draft.call_args.args[-2],'app')
+        save.assert_called_once()
+        self.assertEqual(save.call_args.args[2]['module_id'],module['id'])
+        self.assertEqual(save.call_args.args[-1],'app')
+        self.assertEqual(len(save.call_args.args[5]),31)
+
+    @patch('workbench.snapshot_cases.save_snapshot_cases')
+    @patch('workbench.snapshot_cases.draft_snapshot_cases')
+    def test_snapshot_case_generation_retries_unassociated_batches_per_point(self, draft, save):
+        points=[{'platform':'app','name':f'登录功能点 {index + 1}','expected':'页面显示登录内容',
+                 'review_status':'approved','point_index':index + 8} for index in range(2)]
+        module=self.entity('test_case_module',name='登录',config={'platform':'app','snapshot_points':points})
+        source=Entity.objects.create(project=self.project,kind='skill_source',name='App 用例技能',created_by=self.owner,
+                                     config={'manifest':{'name':'huace-app-case-generator','instructions':'App 用例规范'}})
+
+        def generate_batch(_project,batch_points,_snapshots,_index,_model_id,_skill_id,count,_platform,_case_skill_resource_id):
+            if len(batch_points)>1:
+                raise ValueError('模型返回了未关联审核功能点的用例')
+            return ({'module':'登录','func':'页面快照功能点','snapshot_index':1,'point_count':1},
+                    batch_points,source,[{'point_index':0,'case_id':f'case-{batch_points[0]["name"]}'}])
+
+        draft.side_effect=generate_batch
+        save.return_value={'case_ids':[902,903],'count':2,'artifact_url':'/api/artifacts/2/download/'}
+        response=self.client.post(f'/api/entities/{module["id"]}/generate_snapshot_cases/',{
+            'platform':'app','point_indices':[0,1],'model_id':5,'skill_source_id':source.pk},format='json')
+
+        self.assertEqual(response.status_code,201,response.data)
+        self.assertEqual(draft.call_count,3)
+        self.assertEqual([len(call.args[1]) for call in draft.call_args_list],[2,1,1])
+        self.assertEqual([case['point_index'] for case in save.call_args.args[5]],[0,1])
+
     def test_ui_cases_are_ordered_by_latest_update(self):
         older=self.entity('ui_case',name='较早更新',position=0,config={'platform':'app','automation_status':'needs_mapping',
             'design_steps':[{'action':'打开应用','expected':'显示首页'}],'steps':[]})
@@ -866,4 +1184,8 @@ class PlatformTests(TestCase):
         module=self.entity('module');case=Asset.objects.create(project=self.project,kind='case',name='用例',created_by=self.owner,data={'module_id':module['id']})
         self.assertEqual(self.client.post(f'/api/assets/{case.pk}/duplicate/').status_code,201)
         self.assertEqual(self.client.get('/api/assets/',{'module':module['id']}).data['count'],2)
+        test_module=self.entity('test_case_module')
+        linked_case=self.client.post('/api/assets/',{'project':self.project.pk,'kind':'case','name':'快照功能点用例','data':{'module_id':test_module['id'],'steps':[{'action':'点击按钮','expected':'展示结果'}]}},format='json')
+        self.assertEqual(linked_case.status_code,201,linked_case.data)
+        self.assertEqual(linked_case.data['data']['module_id'],test_module['id'])
         res=self.client.post('/api/assets/import/',{'project':self.project.pk,'items':[{'kind':'case','name':'导入用例','data':{}}]},format='json');self.assertEqual(res.status_code,201,res.data)

@@ -23,6 +23,12 @@ class EntitySerializer(ScopedSerializer):
             except (ValueError, RecursionError) as exc:
                 raise serializers.ValidationError({'config':str(exc)})
             attrs['config']=config
+        if kind=='ui_environment':
+            variables=config.get('variables',{})
+            if not isinstance(variables,dict):
+                raise serializers.ValidationError({'config':'UI 环境 variables 必须是 JSON 对象'})
+            if any(not isinstance(name,str) or not re.fullmatch(r'[\w:.-]{1,100}',name) for name in variables):
+                raise serializers.ValidationError({'config':'UI 环境变量名只允许字母、数字、下划线、点、冒号和连字符，最多 100 个字符'})
         if kind=='requirement':
             if config.get('status','draft') not in ['draft','parsing','ready','reviewing','approved','archived']:
                 raise serializers.ValidationError('无效需求状态')
@@ -63,6 +69,10 @@ class EntitySerializer(ScopedSerializer):
         if kind=='ui_flow':
             platform=config.get('platform','web');ids=config.get('case_ids',[])
             if platform not in ['app','web']:raise serializers.ValidationError({'config':'测试流程平台仅支持 App 或 Web'})
+            if config.get('priority','P1') not in ['P0','P1','P2','P3']:raise serializers.ValidationError({'config':'流程优先级仅支持 P0、P1、P2、P3'})
+            tags=config.get('tags',[])
+            if not isinstance(tags,list) or len(tags)>20 or any(not isinstance(tag,str) or not tag.strip() or len(tag.strip())>50 for tag in tags) or len({tag.strip() for tag in tags})!=len(tags):
+                raise serializers.ValidationError({'config':'流程标签须为不重复的非空文本数组，每项最多 50 个字符且不超过 20 项'})
             if not isinstance(ids,list) or len(ids)>100 or any(type(value) is not int for value in ids) or len(set(ids))!=len(ids):
                 raise serializers.ValidationError({'config':'case_ids 须为不重复的整数数组，最多 100 条'})
             if config.get('status','draft') not in ['draft','ready']:raise serializers.ValidationError({'config':'流程状态仅支持草稿或就绪'})

@@ -84,6 +84,39 @@ class RecordingSessionTests(TestCase):
         self.addCleanup(self.directory.cleanup)
         self.addCleanup(lambda: setattr(recording, '_session', None))
 
+    @patch('workbench.snapshot_points.snapshot_resources')
+    @patch('workbench.snapshot_points.generate_snapshot_points')
+    def test_snapshot_is_saved_to_module_when_captured(self, generate, resources):
+        self.session.update(test_points=[], snapshots=[])
+        directory = Path(self.directory.name) / 'snapshots'
+        directory.mkdir()
+        (directory / 'screen.png').write_bytes(b'image')
+        (directory / 'dom.json').write_text('{}')
+        self.channel.recv.return_value = {'status': 'snapshot', 'screenshot': 'screen.png', 'dom': 'dom.json',
+                                          'snapshot_index': 1, 'content': '登录按钮', 'url': 'https://example.test', 'title': '登录'}
+        resources.return_value = (Mock(pk=100), Mock(pk=101))
+        generate.return_value = [{'name': '登录按钮', 'expected': '按钮可见', 'review_status': 'pending'}]
+        result = recording.capture_recording_snapshot(self.owner, 'session-test', '登录', model_id=100, skill_source_id=101)
+        self.assertEqual(result['test_points'][0]['name'], '登录按钮')
+        self.assertEqual(result['snapshot']['skill_source_id'], 101)
+        self.assertTrue(result['snapshot']['saved_to_module'])
+        self.assertIn('snapshots', result)
+        resources.assert_called_once_with(self.project.pk, 100, 101, 'web')
+        self.assertEqual(generate.call_args.args[7], '登录按钮')
+        module = Entity.objects.get(project=self.project, kind='test_case_module', name='登录')
+        self.assertIn('登录按钮', module.content)
+        self.assertEqual(module.config['snapshot_points'][0]['review_status'], 'pending')
+        recording.approve_recording_test_point(self.owner, 'session-test', 0)
+        module.refresh_from_db()
+        self.assertEqual(module.config['snapshot_points'][0]['review_status'], 'approved')
+        saved = recording.save_recording_snapshot_points(self.owner, 'session-test', 1)
+        self.assertTrue(saved['snapshot']['saved_to_module'])
+        self.assertEqual(Entity.objects.filter(project=self.project, kind='test_case_module', name='登录').count(), 1)
+        module.refresh_from_db()
+        self.assertIn('登录按钮', module.content)
+        self.assertIn('按钮可见', module.content)
+        self.assertEqual(module.config['snapshot_points'][0]['review_status'], 'approved')
+
     def test_status_hides_session_from_other_users(self):
         self.assertEqual(recording.recording_status(self.other), {'active': True, 'session_id': None})
         self.channel.send.assert_not_called()
@@ -131,6 +164,26 @@ class RecordingSessionTests(TestCase):
         self.assertTrue(Revision.objects.filter(entity=item).exists())
         self.assertIsNone(recording._session)
         self.assertFalse(Path(self.directory.name).exists())
+
+    def test_stop_persists_approved_test_points_without_review_metadata(self):
+        capture = {'steps': [{'action': 'goto', 'value': 'https://example.test/login'},
+                             {'action': 'click', 'selector': 'button[data-test="phone-login"]',
+                              'element_label': '手机号登录'}], 'warnings': [], 'error': ''}
+        Path(self.directory.name, 'actions.json').write_text(json.dumps(capture), encoding='utf-8')
+        self.session['test_points'] = [
+            {'name': '手动功能点', 'expected': '切换后展示手机号表单', 'review_status': 'approved'},
+            {'name': '认证 - 手机号登录页', 'expected': '手机号表单正常展示', 'review_status': 'approved'},
+        ]
+        self.channel.recv.return_value = {'status': 'stopped'}
+        self.process.is_alive.return_value = False
+        with patch.dict(os.environ, {'TESTPILOT_ALLOWED_TARGETS': 'example.test'}):
+            item = recording.finish_recording(self.owner, 'session-test', 'Web 录制回归')
+
+        self.assertEqual(item.config['test_points'], [
+            {'name': '手动功能点', 'expected': '切换后展示手机号表单'},
+            {'name': '认证 - 手机号登录页', 'expected': '手机号表单正常展示'},
+        ])
+        self.assertIsNone(recording._session)
 
     def test_stop_error_does_not_create_partial_case(self):
         self.channel.recv.return_value = {'status': 'error', 'error': '浏览器已关闭'}

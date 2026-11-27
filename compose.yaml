@@ -25,6 +25,10 @@ x-backend: &backend
       source: ./backend/.env
       target: /data/.env
       read_only: true
+    - type: bind
+      source: ./skills
+      target: /app/skills
+      read_only: true
   extra_hosts:
     - "host.docker.internal:host-gateway"
   stop_grace_period: 30s
@@ -53,10 +57,14 @@ services:
     command: ["web"]
     ports:
       - "127.0.0.1:${TESTPILOT_BACKEND_PORT:-8001}:8000"
+      - "${TESTPILOT_RECORDING_PROXY_BIND:-127.0.0.1}:18080:18080"
     environment:
       TESTPILOT_DATA_DIR: /data
       TESTPILOT_BROWSER_CHANNEL: ""
       TESTPILOT_BROWSER_EXECUTABLE: /usr/bin/google-chrome
+      TESTPILOT_RECORDING_PROXY_PORT: "18080"
+      TESTPILOT_RECORDING_PROXY_BIND: "${TESTPILOT_RECORDING_PROXY_BIND:-127.0.0.1}"
+      TESTPILOT_RECORDING_PROXY_PUBLIC_HOST: "${TESTPILOT_RECORDING_PROXY_PUBLIC_HOST:-127.0.0.1}"
       SE_START_XVFB: "true"
       SE_START_VNC: "true"
       SE_START_NO_VNC: "true"
